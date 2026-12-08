@@ -1,0 +1,11 @@
+.venv/
+models/
+build/
+tests/ref/data/
+__pycache__/
+*.pyc
+.DS_Store
+*.metallib
+logs/
+ENGINEERING_LOG.md
+*.docx
