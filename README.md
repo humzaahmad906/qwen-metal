@@ -1,12 +1,23 @@
 # qwen-metal
 
-A from-scratch LLM inference engine for **Qwen3.5 and later Qwen models on Apple silicon**, written in C++ and Metal, with one goal: **run Qwen faster than MLX on the same Mac, with equal or better accuracy.**
+A from-scratch LLM inference engine for **Qwen3.5 and later Qwen models on Apple devices, Mac and iPhone**, written in C++ and Metal, with one goal: **run Qwen faster than MLX on the same hardware, with equal or better accuracy.**
 
 MLX has to support every model and every shape. This engine supports only Qwen's small, fixed set of layer types (Gated DeltaNet, gated full attention, SwiGLU MLP, MoE, and the Qwen vision tower), so every hot path can be a hand-fused Metal kernel specialized at load time for the exact head sizes, layer mix and weight format of the checkpoint. MLX is used only as a speed baseline and as a source of ideas; the engine does not depend on it.
 
 The engine follows an internal architecture document (scope, principles, the known MLX weak spots each design rule addresses, memory and execution model, roadmap) that is not part of this repository; its key rules are summarized under [Design rules in one screen](#design-rules-in-one-screen).
 
 > **Status: work in progress.** This branch (`qwen3.5-08B`) targets **Qwen3.5-0.8B, text path first**. Vision, serving and larger models come later. Nothing here is production-ready yet.
+
+## Platforms
+
+The engine is a C++ core with Metal kernels behind a plain C ABI, with no Python or framework dependency at runtime, so the same code is meant to run on:
+
+| Platform | Role | State |
+|---|---|---|
+| **macOS** on Apple silicon (M1 and later) | Development, testing and benchmarking against MLX; local apps and an OpenAI-compatible server later | Builds and runs today |
+| **iOS / iPadOS** (iPhone and iPad) | On-device Qwen inside apps: Swift calls the C ABI, kernels ship as a precompiled `.metallib` | Planned: iOS build target, Swift wrapper, memory budget sized to the device |
+
+Small models such as Qwen3.5-0.8B are the natural fit for phones, and the 8-bit weight format (47% fewer bytes than bf16 at near-identical quality, see below) matters even more there, where memory and bandwidth are tighter. Python in this repo is for tests, reference models and benchmarks only.
 
 ## Where it stands
 
@@ -16,6 +27,7 @@ The engine follows an internal architecture document (scope, principles, the kno
 | M1b: speed | Beat mlx-vlm on prefill and batch-1 decode, same Mac, bf16 | Fast kernels being built and measured (see below) |
 | M1c: algorithmic speedups | Exact MTP speculative decoding, 8-bit weights behind a quality gate | Studied and measured; implementation next |
 | M2: vision | Qwen3.5 ViT, merger, M-RoPE positions | Not started |
+| iOS | iOS build target, Swift wrapper over the C ABI, on-device benchmarks vs MLX Swift | Not started |
 
 ### Accuracy vs Hugging Face fp32 (teacher-forced, 7 prompts)
 
@@ -69,7 +81,7 @@ docs/                      exact model math, dev guide, study reports
 
 ## Build and test
 
-Requirements: Apple silicon Mac, macOS 15 or later, Xcode with the Metal toolchain, CMake, and [uv](https://github.com/astral-sh/uv).
+Requirements (development happens on a Mac today; the iOS target is not wired up yet): Apple silicon Mac, macOS 15 or later, Xcode with the Metal toolchain, CMake, and [uv](https://github.com/astral-sh/uv).
 
 ```bash
 # Python environment (dev only: tests, reference model, baselines)
