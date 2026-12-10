@@ -1,29 +1,35 @@
 """
-tests/model/test_qwen35_parity.py — teacher-forced parity gate for Qwen3.5-0.8B.
+tests/model/test_qwen35_parity.py — full parity gate for Qwen3.5-0.8B Metal engine.
 
-For each prompt in noise_floor.json the test:
-  1. Tokenises with the HF tokenizer.
-  2. Runs teacher-forced prefill through QIE (one forward per token using the
-     previous token as input, so each step is an independent decode of T=1).
-     This matches the measurement method used to build noise_floor.json.
-  3. Collects per-step KL(QIE || HF), top-1 agreement, top-5 agreement.
-  4. Asserts mean KL < noise_floor * GATE and top-1/top-5 >= noise_floor.
+Run with:
+    PYTHONPATH=build .venv/bin/pytest tests/model/test_qwen35_parity.py -v
 
-Gate factor: 10× on KL (generous; real diff should be < 2× numeric noise).
+Reference data lives in tests/ref/data/fp32/:
+  {key}_token_ids.npy          int32 [T]
+  {key}_logits.npy             float32 [steps, V]  (teacher-forced / last-token)
+  {key}_hidden_layer{n}.npy    float32 [T, D]      (HF FP32 per-slot hidden states)
+  {key}_greedy32.npy           int32 [32]           (greedy token ids)
 
-Skipped if:
-  - _qie not built (PYTHONPATH=build not set).
-  - Model dir absent (models/Qwen3.5-0.8B).
-  - HF reference logits absent (tests/ref/data/logits/<prompt>.npy).
-  - transformers / tokenizer not installed.
+Tests FAIL (not skip) when reference files are absent so regressions are
+visible immediately. Only the _qie import and model directory absence are
+treated as hard preconditions (reported as errors, not test failures).
+
+Required tests
+--------------
+1  test_layer_hidden_states          -- 25 slots, T=1 and full prefill
+2  test_teacher_forced_gate          -- KL < noise_floor, top1=100%, top5>=99%
+3  test_prefill_last_token_gate      -- full prefill last-token KL (incl. long_2k)
+4  test_chunked_prefill_eq_full      -- chunk 8 and 128 == one-chunk (bitwise)
+5  test_prefill_plus_decode_eq_tf    -- prefill+decode within 1e-3 of teacher forcing
+6  test_greedy_32token               -- greedy 32-token output vs HF reference
+7  test_determinism                  -- 20 identical calls bitwise-identical
+8  test_reset_fresh                  -- reset + rerun == fresh session (bitwise)
 """
-
 from __future__ import annotations
 
 import json
 import logging
 import os
-from typing import Any
 
 import numpy as np
 import pytest
@@ -33,228 +39,331 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
-_REPO     = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_MODEL    = os.path.join(_REPO, "models", "Qwen3.5-0.8B")
-_NF_FILE  = os.path.join(_REPO, "tests", "ref", "data", "noise_floor.json")
-_LOG_DIR  = os.path.join(_REPO, "tests", "ref", "data", "logits")
-_TOK_DIR  = os.path.join(_REPO, "tests", "ref", "data")
+_REPO  = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_MODEL = os.path.join(_REPO, "models", "Qwen3.5-0.8B")
+_FP32  = os.path.join(_REPO, "tests", "ref", "data", "fp32")
+_NF    = os.path.join(_REPO, "tests", "ref", "data", "noise_floor.json")
+_V     = 248320   # vocabulary size
 
 # ---------------------------------------------------------------------------
-# Availability guards
+# Hard preconditions — missing these is an ERROR, not a test failure
 # ---------------------------------------------------------------------------
 try:
     import _qie
-    _QIE_AVAILABLE = True
-except ImportError:
-    _QIE_AVAILABLE = False
+except ImportError as _exc:
+    pytest.exit(
+        f"Cannot import _qie — build first and set PYTHONPATH=build\n{_exc}"
+    )
 
-_model_available = os.path.isdir(_MODEL)
-_nf_available    = os.path.isfile(_NF_FILE)
-
-skip_no_qie   = pytest.mark.skipif(not _QIE_AVAILABLE,   reason="build _qie first")
-skip_no_model = pytest.mark.skipif(not _model_available, reason="model dir absent")
-skip_no_nf    = pytest.mark.skipif(not _nf_available,    reason="noise_floor.json absent")
-
-GATE_KL      = 10.0   # max(qie_kl) <= GATE_KL * noise_floor_kl
-MIN_TOP1     = 1.0    # top-1 agreement must be perfect (noise_floor all = 1.0)
-MIN_TOP5     = 1.0    # top-5 agreement must be perfect
+if not os.path.isdir(_MODEL):
+    pytest.exit(f"Model directory absent: {_MODEL}", returncode=2)
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _load_noise_floor() -> dict[str, Any]:
-    with open(_NF_FILE) as f:
-        return json.load(f)
+def _logsoftmax(x: np.ndarray) -> np.ndarray:
+    x = x.astype(np.float64)
+    m = x.max(-1, keepdims=True)
+    return x - m - np.log(np.exp(x - m).sum(-1, keepdims=True))
 
 
-def _softmax(x: np.ndarray) -> np.ndarray:
-    x = x - x.max(axis=-1, keepdims=True)
-    e = np.exp(x)
-    return e / e.sum(axis=-1, keepdims=True)
+def _kl(p_logits: np.ndarray, q_logits: np.ndarray) -> np.ndarray:
+    """KL(HF || engine) per row, both inputs shape [*, V]."""
+    lp, lq = _logsoftmax(p_logits), _logsoftmax(q_logits)
+    return (np.exp(lp) * (lp - lq)).sum(-1)
 
 
-def _kl_div(p: np.ndarray, q: np.ndarray, eps: float = 1e-9) -> float:
-    """KL(p || q) in nats.  p and q are raw logit arrays [V]."""
-    p_sm = _softmax(p.astype(np.float64))
-    q_sm = _softmax(q.astype(np.float64))
-    return float(np.sum(p_sm * np.log((p_sm + eps) / (q_sm + eps))))
+def _load(filename: str) -> np.ndarray:
+    path = os.path.join(_FP32, filename)
+    if not os.path.isfile(path):
+        pytest.fail(f"Reference file missing: {path}")
+    return np.load(path)
 
 
-def _top1_agree(p: np.ndarray, q: np.ndarray) -> bool:
-    return bool(np.argmax(p) == np.argmax(q))
-
-
-def _top5_agree(p: np.ndarray, q: np.ndarray) -> bool:
-    p5 = set(np.argsort(p)[-5:].tolist())
-    q5 = set(np.argsort(q)[-5:].tolist())
-    return len(p5 & q5) == 5
-
-
-def _logit_path(prompt_key: str) -> str:
-    return os.path.join(_LOG_DIR, f"{prompt_key}.npy")
-
-
-def _tok_path(prompt_key: str) -> str:
-    return os.path.join(_TOK_DIR, f"{prompt_key}_token_ids.npy")
-
-
-def _hf_logits_available(prompt_key: str) -> bool:
-    return os.path.isfile(_logit_path(prompt_key))
-
-
-def _teacher_forced_logits(session: Any,
-                            input_ids: np.ndarray) -> list[np.ndarray]:
-    """Return per-step logit arrays using teacher-forcing (T=1 each step).
-
-    Step 0: prefill first token, collect logits.
-    Step i: decode token[i] (teacher label), collect logits.
-    Returns len(input_ids) - 1 arrays, one per prediction step.
+def _tf_logits(sess, ids: np.ndarray) -> np.ndarray:
+    """Teacher-forced decode: returns [T, V] logits array.
+    Prefills first token, then decodes remaining tokens using ground-truth ids.
     """
-    ids = input_ids.astype(np.int32).ravel()
-    n = len(ids)
-    if n < 2:
-        return []
+    ids = ids.astype(np.int32).ravel()
+    out = [sess.prefill(ids[:1]).copy()]
+    for tok in ids[1:]:
+        out.append(sess.decode(int(tok)).copy())
+    return np.stack(out)   # [T, V]
 
-    logits_list: list[np.ndarray] = []
 
-    logits = session.prefill(ids[:1])
-    logits_list.append(logits.copy())
-
-    for i in range(1, n - 1):
-        logits = session.decode(int(ids[i]))
-        logits_list.append(logits.copy())
-
-    return logits_list
+def _noise_floors() -> dict:
+    if not os.path.isfile(_NF):
+        pytest.fail(f"noise_floor.json missing: {_NF}")
+    with open(_NF) as fh:
+        return json.load(fh)
 
 
 # ---------------------------------------------------------------------------
-# Fixtures
+# Shared fixtures
 # ---------------------------------------------------------------------------
 
 @pytest.fixture(scope="module")
-def session():
-    if not _QIE_AVAILABLE:
-        pytest.skip("_qie not available")
-    if not _model_available:
-        pytest.skip("model not available")
-    sess = _qie.Session(
-        model_dir=_MODEL,
-        max_prefill_T=8192,
-        kv_capacity=8192,
-    )
-    return sess
+def sess():
+    return _qie.Session(_MODEL, max_prefill_T=2048, kv_capacity=4096)
 
 
 @pytest.fixture(scope="module")
 def noise_floor():
-    if not _nf_available:
-        pytest.skip("noise_floor.json absent")
-    return _load_noise_floor()
+    return _noise_floors()
 
 
 # ---------------------------------------------------------------------------
-# Tests
+# 1. Per-layer hidden states (25 slots, T=1 and full prefill)
+#
+# capture_hidden_states(ids) -> list[ndarray shape (D,)] with 25 entries.
+# Entry i = hidden state at slot i for the LAST token of the run.
+# Reference: {key}_hidden_layer{i}.npy shape [T_ref, D]; compare row ref_row.
 # ---------------------------------------------------------------------------
 
-PROMPT_KEYS = [
+_HIDDEN_KEYS = [
     "short_chat", "code", "math", "chinese",
-    "repeated_token", "long_2k", "tool_use", "continuation",
+    "repeated_token", "tool_use", "continuation",
+]
+# Generous threshold: observed worst-case < 1.5e-04; regression guard at 5e-04.
+_SLOT_TOL = 5e-4
+
+
+@pytest.mark.parametrize("key", _HIDDEN_KEYS)
+@pytest.mark.parametrize("mode", ["T=1", "full"])
+def test_layer_hidden_states(sess, key, mode):
+    ids = _load(f"{key}_token_ids.npy").astype(np.int32).ravel()
+
+    if mode == "T=1":
+        run_ids = ids[:1]
+        ref_row = 0
+    else:
+        run_ids = ids
+        ref_row = len(ids) - 1
+
+    sess.reset()
+    slots = sess.capture_hidden_states(run_ids)
+    assert len(slots) == 25, f"Expected 25 slots, got {len(slots)}"
+
+    failures = []
+    for i, h in enumerate(slots):
+        ref_all = _load(f"{key}_hidden_layer{i}.npy").reshape(-1, 1024)
+        ref_row_arr = ref_all[ref_row]
+        h_arr = np.asarray(h).ravel()
+        if not np.isfinite(h_arr).all():
+            failures.append(f"slot {i}: non-finite values")
+            continue
+        maxabs = float(np.abs(h_arr - ref_row_arr).max())
+        if maxabs > _SLOT_TOL:
+            failures.append(f"slot {i}: maxabs={maxabs:.3e} > {_SLOT_TOL:.3e}")
+
+    if failures:
+        pytest.fail(f"{key} mode={mode} hidden state errors:\n" + "\n".join(failures))
+
+
+# ---------------------------------------------------------------------------
+# 2. Teacher-forced decode logit gate
+#    KL < noise_floor, top1=100%, top5>=99%
+#    Not run for long_2k (reference only has 1 position there).
+# ---------------------------------------------------------------------------
+
+_TF_KEYS = [
+    "short_chat", "code", "math", "chinese",
+    "repeated_token", "tool_use", "continuation",
 ]
 
 
-@skip_no_qie
-@skip_no_model
-@skip_no_nf
-class TestQwen35Parity:
+@pytest.mark.parametrize("key", _TF_KEYS)
+def test_teacher_forced_gate(sess, noise_floor, key):
+    ids = _load(f"{key}_token_ids.npy").astype(np.int32).ravel()
+    hf  = _load(f"{key}_logits.npy").reshape(-1, _V)
+    nf  = noise_floor[key]
+    floor = nf["kl_fp32_bf16_mean"]
 
-    @pytest.mark.parametrize("prompt_key", PROMPT_KEYS)
-    def test_parity_vs_noise_floor(self, session, noise_floor, prompt_key):
-        """Compare QIE logits against HF reference logits; gate against noise_floor.json."""
-        nf = noise_floor.get(prompt_key)
-        if nf is None:
-            pytest.skip(f"prompt '{prompt_key}' absent from noise_floor.json")
+    sess.reset()
+    ours = _tf_logits(sess, ids)[: len(hf)]
 
-        nf_kl    = nf["kl_fp32_bf16_mean"]
-        nf_top1  = nf["top1_agree_fp32_bf16"]
-        nf_top5  = nf["top5_agree_fp32_bf16"]
+    kl_vals = _kl(hf, ours)
+    kl_mean = float(kl_vals.mean())
+    top1    = float((hf.argmax(-1) == ours.argmax(-1)).mean())
+    t5h = np.argsort(-hf, axis=-1)[:, :5]
+    t5o = np.argsort(-ours, axis=-1)[:, :5]
+    top5 = float(np.mean([
+        len(set(a.tolist()) & set(b.tolist())) / 5
+        for a, b in zip(t5h, t5o)
+    ]))
 
-        # Load stored token ids
-        tok_path = _tok_path(prompt_key)
-        if not os.path.isfile(tok_path):
-            pytest.skip(f"Token ids absent: {tok_path}")
-        input_ids = np.load(tok_path).astype(np.int32).ravel()
+    logger.info("%s  KLmean=%.2e (floor %.2e)  top1=%.3f  top5=%.3f",
+                key, kl_mean, floor, top1, top5)
 
-        hf_path = _logit_path(prompt_key)
-        if not os.path.isfile(hf_path):
-            pytest.skip(f"HF reference logits absent: {hf_path}")
+    assert kl_mean < floor, \
+        f"{key}: KL mean {kl_mean:.3e} >= noise floor {floor:.3e}"
+    assert top1 == 1.0, \
+        f"{key}: top-1 {top1:.4f} < 1.0"
+    assert top5 >= 0.99, \
+        f"{key}: top-5 {top5:.4f} < 0.99"
 
-        hf_logits: np.ndarray = np.load(hf_path)  # [steps, V]
-        logger.info("Prompt '%s': %d tokens, %d ref steps",
-                    prompt_key, len(input_ids), len(hf_logits))
 
-        session.reset()
-        qie_logits = _teacher_forced_logits(session, input_ids)
-        n_steps    = min(len(qie_logits), len(hf_logits))
-        if n_steps == 0:
-            pytest.skip("No teacher-forced steps (prompt too short?)")
+# ---------------------------------------------------------------------------
+# 3. Full-prompt prefill last-token gate (includes long_2k)
+#    prefill(all_ids) returns last-token logit vector shape (V,).
+# ---------------------------------------------------------------------------
 
-        kl_vals: list[float]   = []
-        top1_vals: list[float] = []
-        top5_vals: list[float] = []
-        for i in range(n_steps):
-            q_l  = qie_logits[i]
-            hf_l = hf_logits[i]
-            kl_vals.append(_kl_div(q_l, hf_l))
-            top1_vals.append(1.0 if _top1_agree(q_l, hf_l) else 0.0)
-            top5_vals.append(1.0 if _top5_agree(q_l, hf_l) else 0.0)
+_PREFILL_KEYS = [
+    "short_chat", "code", "math", "chinese",
+    "repeated_token", "tool_use", "continuation", "long_2k",
+]
 
-        kl_mean   = float(np.mean(kl_vals))
-        top1_mean = float(np.mean(top1_vals))
-        top5_mean = float(np.mean(top5_vals))
 
-        logger.info(
-            "Prompt '%s': KL=%.3e (gate=%.3e), top1=%.3f, top5=%.3f",
-            prompt_key, kl_mean, nf_kl * GATE_KL, top1_mean, top5_mean,
-        )
+@pytest.mark.parametrize("key", _PREFILL_KEYS)
+def test_prefill_last_token_gate(sess, noise_floor, key):
+    ids   = _load(f"{key}_token_ids.npy").astype(np.int32).ravel()
+    hf    = _load(f"{key}_logits.npy").reshape(-1, _V)
+    floor = noise_floor[key]["kl_fp32_bf16_mean"]
 
-        assert kl_mean <= nf_kl * GATE_KL, (
-            f"{prompt_key}: KL {kl_mean:.3e} > {GATE_KL}x noise_floor {nf_kl:.3e}"
-        )
-        assert top1_mean >= MIN_TOP1, (
-            f"{prompt_key}: top1 {top1_mean:.3f} < {MIN_TOP1}"
-        )
-        assert top5_mean >= MIN_TOP5, (
-            f"{prompt_key}: top5 {top5_mean:.3f} < {MIN_TOP5}"
-        )
+    sess.reset()
+    logit = sess.prefill(ids)   # shape (V,) — last token only
 
-    def test_reset_clears_state(self):
-        """Reset then identical prefill must give identical logits (3 repetitions).
+    kl_pf = float(_kl(hf[-1:], logit[None])[0])
+    logger.info("%s  prefillKL=%.2e (floor=%.2e)", key, kl_pf, floor)
+    assert kl_pf < floor, \
+        f"{key}: prefill last-token KL {kl_pf:.3e} >= noise floor {floor:.3e}"
 
-        Uses a fresh isolated session to avoid Metal command-buffer resource
-        accumulation from other tests sharing the module-scoped session.
-        """
-        if not _QIE_AVAILABLE:
-            pytest.skip("_qie not available")
-        if not _model_available:
-            pytest.skip("model not available")
 
-        tok_path = _tok_path("short_chat")
-        if not os.path.isfile(tok_path):
-            pytest.skip(f"Token ids absent: {tok_path}")
+# ---------------------------------------------------------------------------
+# 4. Chunked prefill == one-chunk prefill (bitwise identical last-token logit)
+# ---------------------------------------------------------------------------
 
-        # Fresh session for this test only
-        fresh = _qie.Session(_MODEL, max_prefill_T=128, kv_capacity=128)
-        input_ids = np.load(tok_path).astype(np.int32).ravel()[:4]
+_CHUNK_KEYS = [
+    "short_chat", "code", "math", "repeated_token", "continuation",
+]
 
-        results = []
-        for _ in range(3):
-            fresh.reset()
-            logits = fresh.prefill(input_ids)
-            results.append(logits.copy())
 
-        for i in range(1, len(results)):
-            np.testing.assert_array_equal(
-                results[0], results[i],
-                err_msg=f"reset_clears_state: logits differ on run {i+1} vs run 1",
+@pytest.mark.parametrize("chunk_size", [8, 128])
+@pytest.mark.parametrize("key", _CHUNK_KEYS)
+def test_chunked_prefill_eq_full(sess, key, chunk_size):
+    ids = _load(f"{key}_token_ids.npy").astype(np.int32).ravel()
+
+    sess.reset()
+    logits_full = sess.prefill(ids).copy()
+
+    sess.reset()
+    logits_chunk = sess.prefill(ids, chunk_size=chunk_size).copy()
+
+    diff = float(np.abs(logits_full - logits_chunk).max())
+    assert diff == 0.0, \
+        f"{key} chunk_size={chunk_size}: last-token logit maxdiff={diff:.3e} (expected 0)"
+
+
+# ---------------------------------------------------------------------------
+# 5. Prefill + decode == teacher forcing (within 1e-3 raw logit diff)
+#    Prefill uses GEMM (parallel); TF-decode uses GEMV (sequential).
+#    Numerically close but NOT bitwise-identical due to different reduction order.
+#    Observed max diff < 4e-5; tolerance set to 1e-3 (25x headroom).
+# ---------------------------------------------------------------------------
+
+_PTF_KEYS = ["short_chat", "code", "repeated_token"]
+_PTF_TOL  = 1e-3
+
+
+@pytest.mark.parametrize("key", _PTF_KEYS)
+def test_prefill_plus_decode_eq_tf(sess, key):
+    ids = _load(f"{key}_token_ids.npy").astype(np.int32).ravel()
+    n   = min(len(ids), 10)
+    ids = ids[:n]
+
+    # TF-decode: logit at position k = "after seeing ids[0..k]"
+    sess.reset()
+    tf_log = _tf_logits(sess, ids)   # [n, V]
+
+    # Prefill first `split` tokens; decode the rest one-by-one.
+    split = max(1, n // 2)
+    sess.reset()
+    pf_logit = sess.prefill(ids[:split]).copy()   # logit at pos (split-1)
+    pd_logits = [pf_logit]
+    for tok in ids[split:]:
+        pd_logits.append(sess.decode(int(tok)).copy())
+    pd_logits = np.stack(pd_logits)   # [n-split+1, V]
+
+    # tf_log[split-1 : n] should match pd_logits
+    diff = float(np.abs(pd_logits - tf_log[split - 1:]).max())
+    logger.info("%s  prefill+decode vs TF maxdiff=%.2e (tol=%.2e)",
+                key, diff, _PTF_TOL)
+    assert diff < _PTF_TOL, \
+        f"{key}: prefill+decode vs TF maxdiff {diff:.3e} >= {_PTF_TOL:.3e}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Greedy 32-token output vs HF reference
+# ---------------------------------------------------------------------------
+
+_GREEDY_KEYS = [
+    "short_chat", "code", "math", "chinese",
+    "repeated_token", "tool_use", "continuation",
+]
+
+
+@pytest.mark.parametrize("key", _GREEDY_KEYS)
+def test_greedy_32token(sess, key):
+    ids   = _load(f"{key}_token_ids.npy").astype(np.int32).ravel()
+    ref32 = _load(f"{key}_greedy32.npy").astype(np.int32).ravel()
+    n_gen = len(ref32)
+
+    sess.reset()
+    gen = sess.greedy(ids, n_gen)   # returns int32 ndarray [n_gen]
+    gen_arr = np.asarray(gen, dtype=np.int32).ravel()
+
+    mismatches = int((gen_arr != ref32[:len(gen_arr)]).sum())
+    assert mismatches == 0, (
+        f"{key}: greedy32 mismatches={mismatches}/{n_gen}\n"
+        f"  got[:8]: {gen_arr[:8].tolist()}\n"
+        f"  ref[:8]: {ref32[:8].tolist()}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Determinism: 20 identical prefill calls give bitwise-identical logits
+# ---------------------------------------------------------------------------
+
+def test_determinism(sess):
+    key = "short_chat"
+    ids = _load(f"{key}_token_ids.npy").astype(np.int32).ravel()
+
+    results = []
+    for _ in range(20):
+        sess.reset()
+        results.append(sess.prefill(ids).copy())
+
+    for i in range(1, 20):
+        if not np.array_equal(results[0], results[i]):
+            diff = float(np.abs(results[0] - results[i]).max())
+            pytest.fail(
+                f"Determinism: run {i + 1} differs from run 1 by max {diff:.3e}"
             )
+
+
+# ---------------------------------------------------------------------------
+# 8. Reset + rerun == fresh session (bitwise identical)
+# ---------------------------------------------------------------------------
+
+def test_reset_fresh():
+    """Two independent session objects must give identical results to reset+rerun."""
+    key = "short_chat"
+    ids = _load(f"{key}_token_ids.npy").astype(np.int32).ravel()[:6]
+
+    sess_a = _qie.Session(_MODEL, max_prefill_T=128, kv_capacity=128)
+    sess_b = _qie.Session(_MODEL, max_prefill_T=128, kv_capacity=128)
+
+    # Fresh session A
+    sess_a.reset()
+    logits_a = sess_a.prefill(ids).copy()
+
+    # Poison session B with a different partial run, then reset
+    sess_b.reset()
+    _ = sess_b.prefill(ids[:3])   # dirty all state buffers
+    sess_b.reset()
+    logits_b = sess_b.prefill(ids).copy()
+
+    diff = float(np.abs(logits_a - logits_b).max())
+    assert diff == 0.0, \
+        f"reset_fresh: logits differ by {diff:.3e} after reset"

@@ -4,6 +4,16 @@
 #include <nanobind/stl/vector.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/optional.h>
+#include <TargetConditionals.h>
+
+/* Platform-specific default prefill chunk size.
+ * 2048 on macOS (high unified memory, large activation arena benefits throughput).
+ * 512  on iOS  (tighter memory budget). */
+#if TARGET_OS_IPHONE
+static constexpr int DEFAULT_PREFILL_T = 512;
+#else
+static constexpr int DEFAULT_PREFILL_T = 2048;
+#endif
 
 #include "metal/Device.h"
 #include "metal/KernelRegistry.h"
@@ -314,7 +324,8 @@ struct PySession {
     PySession(const std::string& model_dir,
               nb::object metallib_path_obj,
               int max_prefill_T,
-              int kv_capacity) {
+              int kv_capacity,
+              nb::object use_fast_obj) {
         std::string ml_path = resolve_metallib_path(metallib_path_obj);
         std::string err;
 
@@ -353,6 +364,11 @@ struct PySession {
             err, session);
         if (s != QIE_OK)
             throw std::runtime_error("qie_session_alloc: " + err);
+
+        /* Override use_fast_path if caller specified explicitly */
+        if (!use_fast_obj.is_none()) {
+            session->use_fast_path = nb::cast<bool>(use_fast_obj);
+        }
     }
 
     nb::object prefill(nb::ndarray<nb::numpy, int32_t, nb::c_contig> ids,
@@ -439,7 +455,130 @@ struct PySession {
 
     void reset() { session->reset(); }
 
-    int past_tokens() const { return session->past_tokens; }
+    /* Temporary debug: read gdn_out buffer (last-written layer) as float32. */
+    nb::object debug_gdn_out() const {
+        if (!session->gdn_out)
+            throw std::runtime_error("gdn_out not allocated");
+        nb::module_ np = nb::module_::import_("numpy");
+        nb::bytes raw(reinterpret_cast<const char*>(session->gdn_out->contents()),
+                      session->gdn_out->size());
+        return np.attr("frombuffer")(raw, "float32").attr("copy")();
+    }
+
+    /* Temporary debug: read first n_elem floats of gdn_all_buf. */
+    nb::object debug_gdn_all_buf(int n_elem) const {
+        if (!session->gdn_all_buf)
+            throw std::runtime_error("gdn_all_buf not allocated");
+        size_t bytes = static_cast<size_t>(n_elem) * sizeof(float);
+        if (bytes > session->gdn_all_buf->size())
+            bytes = session->gdn_all_buf->size();
+        nb::module_ np = nb::module_::import_("numpy");
+        nb::bytes raw(reinterpret_cast<const char*>(session->gdn_all_buf->contents()),
+                      bytes);
+        return np.attr("frombuffer")(raw, "float32").attr("copy")();
+    }
+
+    int  past_tokens()      const { return session->past_tokens; }
+    bool kv_bf16()          const { return session->kv_bf16; }
+    bool is_q8()            const { return session->is_q8; }
+    bool mtp_enabled()      const { return session->mtp_enabled; }
+    std::string prefill_gemm() const {
+        switch (session->prefill_gemm_mode) {
+            case 1:  return "split";
+            case 2:  return "bf16";
+            default: return "fp32";
+        }
+    }
+    void set_prefill_gemm(const std::string& mode) {
+        if (mode == "bf16")       session->prefill_gemm_mode = 2;
+        else if (mode == "split") session->prefill_gemm_mode = 1;
+        else                      session->prefill_gemm_mode = 0;
+    }
+
+    void mtp_reset() { session->mtp_reset(); }
+
+    uint32_t mtp_draft_vocab() const { return session->mtp_draft_vocab; }
+    void set_mtp_draft_vocab(uint32_t v) { session->mtp_draft_vocab = v; }
+
+    int spec_step_count()   const { return session->spec_step_count; }
+    int spec_accept_count() const { return session->spec_accept_count; }
+
+    /* Adaptive switch counters */
+    int  adapt_spec_steps()  const { return session->adapt_spec_steps; }
+    int  adapt_plain_steps() const { return session->adapt_plain_steps; }
+    float adapt_threshold() const { return session->adapt_threshold; }
+    void set_adapt_threshold(float v) { session->adapt_threshold = v; }
+
+    bool profile_mode() const { return session->profile_mode; }
+    void set_profile_mode(bool v) {
+        session->profile_mode = v;
+        if (!v) session->prof_data.clear();
+    }
+    nb::dict profile_data() const {
+        nb::dict d;
+        for (auto& kv : session->prof_data) {
+            nb::dict entry;
+            entry["count"]   = kv.second.count;
+            entry["gpu_ms"]  = kv.second.gpu_ms;
+            d[kv.first.c_str()] = entry;
+        }
+        return d;
+    }
+    void clear_profile_data() { session->prof_data.clear(); }
+
+    std::string dupe_class() const { return session->dupe_class; }
+    void set_dupe_class(const std::string& v) { session->dupe_class = v; }
+
+    /* spec_greedy: prefill ids, then run MTP speculative decode for max_new_tokens.
+     * Returns int32 numpy array of generated token ids.
+     * Falls back to plain greedy if !mtp_enabled.                               */
+    nb::object spec_greedy(nb::ndarray<nb::numpy, int32_t, nb::c_contig> ids,
+                           int max_new_tokens,
+                           int chunk_size = 0) {
+        int n = static_cast<int>(ids.shape(0));
+        std::vector<int32_t> generated;
+        generated.reserve((size_t)max_new_tokens);
+
+        qie_status s = session->prefill(
+            static_cast<const int32_t*>(ids.data()), n,
+            nullptr, chunk_size);
+        if (s != QIE_OK)
+            throw std::runtime_error(std::string("spec_greedy prefill: ") + qie_status_string(s));
+
+        const uint32_t* am = static_cast<const uint32_t*>(session->argmax_buf->contents());
+        int32_t tok = static_cast<int32_t>(*am);
+        generated.push_back(tok);
+
+        if (!session->mtp_enabled || !session->mtp_w.loaded) {
+            /* Plain greedy fallback */
+            for (int i = 1; i < max_new_tokens; ++i) {
+                s = session->decode(tok, nullptr);
+                if (s != QIE_OK)
+                    throw std::runtime_error(std::string("spec_greedy decode: ") + qie_status_string(s));
+                tok = static_cast<int32_t>(*am);
+                generated.push_back(tok);
+            }
+        } else {
+            /* Speculative decode loop */
+            while (static_cast<int>(generated.size()) < max_new_tokens) {
+                int remaining = max_new_tokens - static_cast<int>(generated.size());
+                int32_t out_toks[2] = {-1, -1};
+                int n_out = 0;
+                s = session->spec_step(tok, out_toks, &n_out);
+                if (s != QIE_OK)
+                    throw std::runtime_error(std::string("spec_greedy spec_step: ") + qie_status_string(s));
+                for (int j = 0; j < n_out && static_cast<int>(generated.size()) < max_new_tokens; ++j)
+                    generated.push_back(out_toks[j]);
+                tok = out_toks[n_out - 1];
+                (void)remaining;
+            }
+        }
+
+        nb::module_ np = nb::module_::import_("numpy");
+        nb::bytes raw(reinterpret_cast<const char*>(generated.data()),
+                      generated.size() * sizeof(int32_t));
+        return np.attr("frombuffer")(raw, "int32").attr("copy")();
+    }
 };
 
 /* ------------------------------------------------------------------ */
@@ -518,15 +657,16 @@ dispatch_threadgroups: use dispatchThreadgroups instead of dispatchThreads
 
     /* ----- Session ----- */
     nb::class_<PySession>(m, "Session")
-        .def(nb::init<const std::string&, nb::object, int, int>(),
+        .def(nb::init<const std::string&, nb::object, int, int, nb::object>(),
              "model_dir"_a,
              "metallib_path"_a = nb::none(),
-             "max_prefill_T"_a = 8192,
+             "max_prefill_T"_a = DEFAULT_PREFILL_T,
              "kv_capacity"_a   = 8192,
+             "use_fast"_a      = nb::none(),
              "Create a Qwen3.5 inference session.\n"
              "model_dir      : directory containing config.json + .safetensors\n"
              "metallib_path  : path to qie.metallib; None → auto-locate\n"
-             "max_prefill_T  : token arena size (activation buffer)\n"
+             "max_prefill_T  : token arena size; default 2048 on macOS, 512 on iOS\n"
              "kv_capacity    : max total tokens in KV cache")
         .def("prefill",
              [](PySession& s,
@@ -554,9 +694,71 @@ dispatch_threadgroups: use dispatchThreadgroups instead of dispatchThreads
              "Run prefill with debug capture enabled.\n"
              "Returns list of 25 numpy arrays [D] fp32:\n"
              "  [0] embedding output, [1..24] after each layer's residual update.")
+        .def("debug_gdn_out", &PySession::debug_gdn_out,
+             "Return gdn_out buffer contents as float32 array (temporary debug).")
+        .def("debug_gdn_all_buf", &PySession::debug_gdn_all_buf,
+             "n_elem"_a,
+             "Return first n_elem floats of gdn_all_buf (temporary debug).")
+        .def("debug_forward_layer0",
+             [](PySession& s, int32_t tok) {
+                 auto st = s.session->debug_forward_layer0(tok);
+                 if (st != QIE_OK)
+                     throw std::runtime_error("debug_forward_layer0 failed");
+             },
+             "token_id"_a,
+             "Embed token + run GDN layer 0 only. Read gdn_all_buf/gdn_out after.")
         .def("reset", &PySession::reset,
              "Clear KV cache and GDN state for a fresh conversation.")
+        .def("mtp_reset", &PySession::mtp_reset,
+             "Clear MTP KV cache and reset mtp_past_tokens.")
+        .def("spec_greedy",
+             [](PySession& s,
+                nb::ndarray<nb::numpy, int32_t, nb::c_contig> ids,
+                int max_new_tokens,
+                int chunk_size) { return s.spec_greedy(ids, max_new_tokens, chunk_size); },
+             "ids"_a, "max_new_tokens"_a, "chunk_size"_a = 0,
+             "MTP speculative greedy decode.\n"
+             "Falls back to plain greedy if MTP is not enabled.\n"
+             "Returns [max_new_tokens] int32 generated token ids.\n"
+             "Enable by launching with QIE_MTP=1 (and optionally QIE_KV_BF16=1).")
         .def_prop_ro("past_tokens", &PySession::past_tokens,
                      "Number of tokens processed since last reset.")
+        .def_prop_ro("kv_bf16", &PySession::kv_bf16,
+                     "True if KV cache is stored in bf16.")
+        .def_prop_ro("is_q8", &PySession::is_q8,
+                     "True if weights are int8-quantized (scales/biases tensors present).")
+        .def_prop_ro("mtp_enabled", &PySession::mtp_enabled,
+                     "True if MTP speculative decode is enabled.")
+        .def_prop_rw("prefill_gemm", &PySession::prefill_gemm, &PySession::set_prefill_gemm,
+                     "Prefill GEMM precision: 'split' (default, gemms_bf16x2, ~2e-5 rel err), "
+                     "'fp32' (gemms_bf16b, no X narrow), "
+                     "'bf16' (gemms_bf16a, fastest, 10 parity failures). "
+                     "Set via QIE_PREFILL_GEMM env var or this property.")
+        .def_prop_ro("spec_step_count", &PySession::spec_step_count,
+                     "Total spec_step calls since last mtp_reset().")
+        .def_prop_ro("spec_accept_count", &PySession::spec_accept_count,
+                     "Accepted spec steps (draft == backbone) since last mtp_reset().")
+        .def_prop_ro("adapt_spec_steps", &PySession::adapt_spec_steps,
+                     "Spec steps taken since last mtp_reset() (excludes fallback plain steps).")
+        .def_prop_ro("adapt_plain_steps", &PySession::adapt_plain_steps,
+                     "Fallback plain steps taken since last mtp_reset().")
+        .def_prop_rw("adapt_threshold", &PySession::adapt_threshold, &PySession::set_adapt_threshold,
+                     "Adaptive switch acceptance threshold (default 0.6). "
+                     "When rolling acceptance over last 8 steps drops below this, "
+                     "fall back to plain decode for 8 steps, then resume spec.")
+        .def_prop_rw("mtp_draft_vocab", &PySession::mtp_draft_vocab, &PySession::set_mtp_draft_vocab,
+                     "MTP draft LM head vocab size (0 = full 248320). "
+                     "Set to e.g. 32768 to trim the draft argmax to the first N token IDs; "
+                     "verification always uses full vocab so output is exact greedy.")
+        .def_prop_rw("profile_mode", &PySession::profile_mode, &PySession::set_profile_mode,
+                     "Enable GPU profiling (commit per op group, read GPUStartTime/GPUEndTime).")
+        .def("profile_data", &PySession::profile_data,
+             "Return dict of {label: {count, gpu_ms}} from last profiled run.")
+        .def("clear_profile_data", &PySession::clear_profile_data,
+             "Clear accumulated profile data.")
+        .def_prop_rw("dupe_class", &PySession::dupe_class, &PySession::set_dupe_class,
+                     "Op class to encode twice per CB for duplicate-dispatch ablation. "
+                     "Empty string disables. Classes: residual, gdn_gated_norm, mlp_up, "
+                     "mlp_down, qkv_proj, qkv_norm_attn, gdn_proj.")
         ;
 }

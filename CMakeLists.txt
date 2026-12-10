@@ -29,10 +29,25 @@ find_package(nanobind REQUIRED PATHS "${NB_DIR}" NO_DEFAULT_PATH)
 # Metal kernel compilation → build/qie.metallib
 # -------------------------------------------------------------------------
 set(METAL_INCLUDE_DIR "${CMAKE_SOURCE_DIR}/src/kernels/include")
+# MLX Metal kernel headers (steel_attention structure, MIT License).
+# attns_steel.metal includes these at compile time only — no runtime dep on MLX.
+# To override: cmake -DMLX_INCLUDE_DIR=/path/to/mlx/include ...
+if(NOT MLX_INCLUDE_DIR)
+    set(MLX_INCLUDE_DIR
+        "$ENV{HOME}/miniforge3/envs/vlm/lib/python3.12/site-packages/mlx/include"
+    )
+    if(NOT EXISTS "${MLX_INCLUDE_DIR}")
+        # Try conda base env path
+        set(MLX_INCLUDE_DIR
+            "/opt/homebrew/Caskroom/miniconda/base/envs/vlm/lib/python3.12/site-packages/mlx/include"
+        )
+    endif()
+endif()
 set(METAL_FLAGS
     -std=metal3.1
     -fno-fast-math
     -I "${METAL_INCLUDE_DIR}"
+    -I "${MLX_INCLUDE_DIR}"
 )
 
 file(GLOB METAL_SOURCES CONFIGURE_DEPENDS
@@ -78,6 +93,7 @@ set(QIE_CXX_SOURCES
     src/model/safetensors.cpp
     src/model/model_descriptor.cpp
     src/model/qwen35.cpp
+    src/model/quant_loader.cpp
 )
 
 set(QIE_MM_SOURCES

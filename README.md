@@ -23,9 +23,9 @@ Small models such as Qwen3.5-0.8B are the natural fit for phones, and the 8-bit 
 
 | Milestone | What it means | State |
 |---|---|---|
-| M1a: correctness | Engine logits match Hugging Face fp32 within the bf16-vs-fp32 noise floor | In progress: top-1 100% on all 7 reference prompts in decode; chunked prefill and one repeated-token case still being fixed |
-| M1b: speed | Beat mlx-vlm on prefill and batch-1 decode, same Mac, bf16 | Fast kernels being built and measured (see below) |
-| M1c: algorithmic speedups | Exact MTP speculative decoding, 8-bit weights behind a quality gate | Studied and measured; implementation next |
+| M1a: correctness | Engine logits match Hugging Face fp32 within the bf16-vs-fp32 noise floor | **Done.** KL vs HF fp32 ≈ 1e-11 on all reference prompts; chunked prefill bit-identical to one-shot prefill; deterministic |
+| M1b: speed | Beat mlx-vlm on prefill and batch-1 decode, same Mac, bf16 | **Partly.** bf16 decode at or slightly above mlx-vlm; prefill ~85–90% of mlx-vlm in the fast preset (exact preset slower, by design) |
+| M1c: algorithmic speedups | Exact MTP speculative decoding, 8-bit weights behind a quality gate | **MTP done** (exact, 1.22–1.28× on code/JSON/math). **8-bit working** (quality at noise floor) but decode still slower than mlx-vlm's 8-bit; being optimized |
 | M2: vision | Qwen3.5 ViT, merger, M-RoPE positions | Not started |
 | iOS | iOS build target, Swift wrapper over the C ABI, on-device benchmarks vs MLX Swift | Not started |
 
@@ -35,9 +35,28 @@ Small models such as Qwen3.5-0.8B are the natural fit for phones, and the 8-bit 
 |---|---|---|
 | HF bf16 vs HF fp32 (the noise floor) | 2.0e-4 to 7.7e-4 | 100% |
 | mlx-vlm bf16 | 2.2e-4 to 7.8e-4 | 96.6% to 100% |
-| This engine, decode path (current) | 2.0e-5 to 5.7e-4 on 6 of 7 prompts; 2.8e-3 on `repeated_token` (bug being fixed) | 100% |
+| This engine, exact preset | ~1e-11 (prefill ~1e-10) | 100% |
 
-The engine keeps activations in fp32 (weights stay bf16), so on most prompts it tracks the fp32 reference 3 to 10 times more closely than mlx-vlm does.
+The engine keeps activations in fp32 (weights stay bf16), so it reproduces the fp32 reference essentially exactly, about seven orders of magnitude tighter than mlx-vlm.
+
+### Two presets
+
+| Preset | Prefill GEMM | KV cache | Accuracy vs HF fp32 | Speed |
+|---|---|---|---|---|
+| **exact** (default) | split-bf16 (two bf16 MMAs per fp32 activation, ~2e-5 relative error) | fp32 | KL ~1e-11 | decode ≈ mlx-vlm; prefill slower |
+| **fast** | bf16 | bf16 | KL ~1e-4 (mlx-vlm level) | decode ≥ mlx-vlm; prefill ~85–90% of mlx-vlm |
+
+### Current numbers (M3 Pro, 18 GiB, Qwen3.5-0.8B)
+
+| | This engine | mlx-vlm |
+|---|---|---|
+| bf16 decode, context 128 | 78 tok/s | 77 tok/s |
+| bf16 decode, context 8K (bf16 KV) | 71.6 tok/s | 69.8 tok/s |
+| Decode with exact MTP, code / JSON / math prompts | 97–102 tok/s | — |
+| 8-bit decode, context 128 | 103 tok/s | 130 tok/s |
+| Prefill 2K / 8K tokens, fast preset | ~2.9K / ~2.5K tok/s | 3.2K / 3.0K tok/s |
+
+A full benchmark on an idle GPU, including mlx-vlm with its own MTP enabled, will replace this table.
 
 ### MLX baseline to beat (M3 Pro, 18 GiB, bf16, idle GPU)
 
@@ -54,9 +73,7 @@ Batch-1 decode is memory-bandwidth bound (about 1.5 GB of weights read per token
 - **Exact MTP speculative decoding.** Qwen3.5 ships a built-in multi-token-prediction head. Measured draft acceptance on the model's own output is 0.63 overall and 0.77 to 0.84 on code, math and JSON. Verification kernels here are bitwise batch-invariant, so speculative output is identical to plain greedy output. mlx-vlm's MTP path changed the greedy output on 14 of 32 test prompts. See [`docs/mtp_study.md`](docs/mtp_study.md).
 - **8-bit weights.** Affine int8 with group size 64 (MLX's 8-bit format) reads 47% fewer bytes with KL vs bf16 at the noise-floor level and 100% top-1 agreement; 4-bit is too lossy for a 0.8B model. See [`docs/quant_study.md`](docs/quant_study.md).
 
-Prefill is compute bound, and there the gain comes from Qwen-specialized fused kernels (flash attention for head size 256, chunked Gated DeltaNet).
-
-Engine speed numbers will be added once M1a passes; a speed number from an engine with known correctness bugs is not worth publishing.
+Prefill is compute bound. There the engine adopts mlx's proven designs where they are faster (steel GEMM tiling, steel attention, packed Gated DeltaNet recurrence; MIT, see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)) and adds Qwen-specific fusions on top. Engine surveys and kernel studies behind these choices are in [`docs/`](docs/).
 
 ## Repository layout
 

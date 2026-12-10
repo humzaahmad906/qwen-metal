@@ -6,7 +6,7 @@
  * Function-constant index range (non-overlapping within qie.metallib):
  *   linear.metal  : 0        (ACCUMULATE bool)
  *   pointwise.metal: 0–2, 10–15
- *   gemvf.metal   : 20–25   (defined here)
+ *   gemvf.metal   : 20–27   (defined here)
  *
  * ═══════════════════════════════════════════════════════════════════════════
  * KERNEL 1  —  gemvf_bf16
@@ -138,6 +138,11 @@ constant int  GEMVF_ROWS_PER_TG     [[function_constant(23)]];  // 1/4/8
 constant bool GEMVF_EMIT_LOGITS     [[function_constant(24)]];  // lmhead only
 constant bool GEMVF_FUSE_SWIGLU_OUT [[function_constant(25)]];  // gate/up paired output
 constant int  GEMVF_SPLITK_S        [[function_constant(26)]];  // split-K: num K-slices (1..8)
+// FC 27 is optional: not setting it is equivalent to GEMVF_BATCH_IN_TG=false.
+// Pattern from attention.metal (is_function_constant_defined for backward compat).
+constant bool _gemvf_bit_fc [[function_constant(27)]];
+constant bool GEMVF_BATCH_IN_TG =
+    is_function_constant_defined(_gemvf_bit_fc) && _gemvf_bit_fc;
 
 // ── Input mode constants ───────────────────────────────────────────────────
 constant constexpr int GEMVF_MODE_PLAIN   = 0;
@@ -322,97 +327,147 @@ kernel void gemvf_bf16(
 {
     uint rows_per_tg = (uint)GEMVF_ROWS_PER_TG;
     uint tg_size     = rows_per_tg * 32u;
-
-    // Decode TG id into batch index b and first output row n_start
     uint n_tgs_per_batch = (N_total + rows_per_tg - 1u) / rows_per_tg;
-    uint b       = tg_id / n_tgs_per_batch;
-    uint n_start = (tg_id % n_tgs_per_batch) * rows_per_tg;
 
-    if (b >= B) return;
+    // ── Decode TG id — two modes ─────────────────────────────────────────
+    // BATCH_IN_TG=false (default): each TG handles one (b, row-block) pair.
+    //   grid = (n_tgs_per_batch * B, 1, 1)
+    // BATCH_IN_TG=true: each TG handles one row-block for ALL B tokens.
+    //   grid = (n_tgs_per_batch, 1, 1); inner B loop in Phase 1 + Phase 2.
+    uint b, n_start, b_hi;
+    if (GEMVF_BATCH_IN_TG) {
+        b       = 0u;
+        n_start = tg_id * rows_per_tg;
+        b_hi    = B;
+        // For PLAIN mode there are no Phase 1 barriers → safe early exit.
+        if (GEMVF_INPUT_MODE == GEMVF_MODE_PLAIN && n_start >= N_total) return;
+    } else {
+        b       = tg_id / n_tgs_per_batch;
+        n_start = (tg_id % n_tgs_per_batch) * rows_per_tg;
+        b_hi    = b + 1u;
+        if (b >= B) return;
+    }
 
     // ── Phase 1: RMSNorm (RMSNORM mode only) ─────────────────────────────
     // PLAIN: no Phase 1 — x is read directly in Phase 2 (no TG memory used).
-    // RMSNORM: 2-pass normalize; ALL threads must participate in every barrier
-    //          (including threads whose n >= N_total — they still contribute to
-    //          the sum_sq reduction).
+    // RMSNORM: 2-pass normalize; ALL threads must participate in every barrier.
     if (GEMVF_INPUT_MODE == GEMVF_MODE_RMSNORM) {
-        threadgroup float* tg_x       = tg_buf;
-        threadgroup float* tg_sg_sums = tg_buf + K;
-        threadgroup float* tg_inv_rms = tg_buf + K + rows_per_tg;
-
-        device const float* x_row = x + b * K;
-        float partial_sq = 0.0f;
-        for (uint k = tid; k < K; k += tg_size) {
-            float v = x_row[k];
-            tg_x[k] = v;
-            partial_sq = fma(v, v, partial_sq);
-        }
-        float sg_sq = simd_sum(partial_sq);
-        if (simd_lane == 0u) {
-            tg_sg_sums[simd_id] = sg_sq;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid == 0u) {
-            float total_sq = 0.0f;
-            for (uint s = 0u; s < rows_per_tg; ++s) {
-                total_sq += tg_sg_sums[s];
+        if (GEMVF_BATCH_IN_TG) {
+            // B separate norm passes stored contiguously:
+            //   tg_buf[0..B*K-1] = x_norms[0..B-1],
+            //   tg_buf[B*K..B*K+rpt-1] = sg_sums (reused per pass),
+            //   tg_buf[B*K+rpt] = inv_rms (reused per pass).
+            threadgroup float* tg_sg_sums = tg_buf + B * K;
+            threadgroup float* tg_inv_rms = tg_buf + B * K + rows_per_tg;
+            for (uint bb = 0u; bb < B; ++bb) {
+                threadgroup float* tg_xb  = tg_buf + bb * K;
+                device const float* x_row = x + bb * K;
+                float partial_sq = 0.0f;
+                for (uint k = tid; k < K; k += tg_size) {
+                    float v = x_row[k];
+                    tg_xb[k] = v;
+                    partial_sq = fma(v, v, partial_sq);
+                }
+                float sg_sq = simd_sum(partial_sq);
+                if (simd_lane == 0u) tg_sg_sums[simd_id] = sg_sq;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0u) {
+                    float total_sq = 0.0f;
+                    for (uint s = 0u; s < rows_per_tg; ++s) total_sq += tg_sg_sums[s];
+                    tg_inv_rms[0] = rsqrt(total_sq / float(K) + GEMVF_RN_EPS);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float inv_rms = tg_inv_rms[0];
+                for (uint k = tid; k < K; k += tg_size) {
+                    float wi = bf16_to_f32_bits(norm_w[k]);
+                    tg_xb[k] = tg_xb[k] * inv_rms * (1.0f + wi);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            tg_inv_rms[0] = rsqrt(total_sq / float(K) + GEMVF_RN_EPS);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            threadgroup float* tg_x       = tg_buf;
+            threadgroup float* tg_sg_sums = tg_buf + K;
+            threadgroup float* tg_inv_rms = tg_buf + K + rows_per_tg;
 
-        float inv_rms = tg_inv_rms[0];
-        for (uint k = tid; k < K; k += tg_size) {
-            float wi = bf16_to_f32_bits(norm_w[k]);
-            tg_x[k] = tg_x[k] * inv_rms * (1.0f + wi);
+            device const float* x_row = x + b * K;
+            float partial_sq = 0.0f;
+            for (uint k = tid; k < K; k += tg_size) {
+                float v = x_row[k];
+                tg_x[k] = v;
+                partial_sq = fma(v, v, partial_sq);
+            }
+            float sg_sq = simd_sum(partial_sq);
+            if (simd_lane == 0u) {
+                tg_sg_sums[simd_id] = sg_sq;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                float total_sq = 0.0f;
+                for (uint s = 0u; s < rows_per_tg; ++s) {
+                    total_sq += tg_sg_sums[s];
+                }
+                tg_inv_rms[0] = rsqrt(total_sq / float(K) + GEMVF_RN_EPS);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float inv_rms = tg_inv_rms[0];
+            for (uint k = tid; k < K; k += tg_size) {
+                float wi = bf16_to_f32_bits(norm_w[k]);
+                tg_x[k] = tg_x[k] * inv_rms * (1.0f + wi);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // All threads past Phase 1; early return is safe below.
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        // All threads past Phase 1; early return is safe below.
     }
 
-    // ── Phase 2: Each simdgroup dot-products its W row(s) ────────────────
+    // ── Phase 2: Each simdgroup dot-products for b in [b..b_hi) ─────────
+    // BATCH_IN_TG=false: b_hi = b+1, runs once (identical to previous code).
+    // BATCH_IN_TG=true:  b_hi = B,   runs B times; W loaded once, reused.
     uint n = n_start + simd_id;
     if (n >= N_total) return;
 
     if (GEMVF_FUSE_SWIGLU_OUT) {
-        // Paired gate+up: W0=gate[n,K], W1=up[n,K].
-        // Both dot products are interleaved in one pass (4 bfloat4 loads/step).
         device const bfloat* W_gate_row = W0 + n * K;
         device const bfloat* W_up_row   = W1 + n * K;
-        float gate_j, up_j;
-        if (GEMVF_INPUT_MODE == GEMVF_MODE_PLAIN) {
-            gemvf_dot_paired_plain(W_gate_row, W_up_row,
-                                   x + b * K, K, simd_lane, gate_j, up_j);
-        } else {
-            gemvf_dot_paired(W_gate_row, W_up_row,
-                             tg_buf, K, simd_lane, gate_j, up_j);
-        }
-        if (simd_lane == 0u) {
-            float silu_val = gate_j / (1.0f + exp(-gate_j));
-            float h = silu_val * up_j;
-            uint out_idx = b * N_total + n;
-            if (GEMVF_ACCUMULATE) y[out_idx] += h;
-            else                  y[out_idx]  = h;
+        for (uint bb = b; bb < b_hi; ++bb) {
+            threadgroup const float* tg_xb =
+                GEMVF_BATCH_IN_TG ? (tg_buf + bb * K) : tg_buf;
+            float gate_j, up_j;
+            if (GEMVF_INPUT_MODE == GEMVF_MODE_PLAIN) {
+                gemvf_dot_paired_plain(W_gate_row, W_up_row,
+                                       x + bb * K, K, simd_lane, gate_j, up_j);
+            } else {
+                gemvf_dot_paired(W_gate_row, W_up_row,
+                                 tg_xb, K, simd_lane, gate_j, up_j);
+            }
+            if (simd_lane == 0u) {
+                float silu_val = gate_j / (1.0f + exp(-gate_j));
+                float h = silu_val * up_j;
+                uint out_idx = bb * N_total + n;
+                if (GEMVF_ACCUMULATE) y[out_idx] += h;
+                else                  y[out_idx]  = h;
+            }
         }
     } else {
-        // Standard single-row GEMV with multi-segment routing.
         uint local_row;
         device const bfloat* W_seg = gemvf_select_seg(
             n, N0, N1, N2, W0, W1, W2, W3, K, GEMVF_N_SEGS, local_row);
         device const bfloat* W_row = W_seg + local_row * K;
-
-        float result;
-        if (GEMVF_INPUT_MODE == GEMVF_MODE_PLAIN) {
-            result = gemvf_dot_plain(W_row, x + b * K, K, simd_lane);
-        } else {
-            result = gemvf_dot_tg(W_row, tg_buf, K, simd_lane);
-        }
-
-        if (simd_lane == 0u) {
-            uint out_idx = b * N_total + n;
-            if (GEMVF_ACCUMULATE) y[out_idx] += result;
-            else                  y[out_idx]  = result;
+        for (uint bb = b; bb < b_hi; ++bb) {
+            threadgroup const float* tg_xb =
+                GEMVF_BATCH_IN_TG ? (tg_buf + bb * K) : tg_buf;
+            float result;
+            if (GEMVF_INPUT_MODE == GEMVF_MODE_PLAIN) {
+                result = gemvf_dot_plain(W_row, x + bb * K, K, simd_lane);
+            } else {
+                result = gemvf_dot_tg(W_row, tg_xb, K, simd_lane);
+            }
+            if (simd_lane == 0u) {
+                uint out_idx = bb * N_total + n;
+                if (GEMVF_ACCUMULATE) y[out_idx] += result;
+                else                  y[out_idx]  = result;
+            }
         }
     }
 }
@@ -430,6 +485,8 @@ kernel void gemvf_lmhead_argmax(
     constant     uint&      N_vocab      [[buffer(6)]],
     constant     uint&      K            [[buffer(7)]],
     constant     uint&      N_TG         [[buffer(8)]],
+    // buffer(9) = B: only bound when GEMVF_BATCH_IN_TG=true; unused otherwise.
+    constant     uint&      B            [[buffer(9)]],
     threadgroup  float*     tg_buf       [[threadgroup(0)]],
     uint tid       [[thread_position_in_threadgroup]],
     uint simd_id   [[simdgroup_index_in_threadgroup]],
@@ -440,78 +497,161 @@ kernel void gemvf_lmhead_argmax(
     uint tg_size  = rpt * 32u;
     uint n_start  = tg_id * rpt;
 
-    // ── TG-memory layout ──────────────────────────────────────────────────
-    threadgroup float* tg_x       = tg_buf;               // [K]  x_norm
-    threadgroup float* tg_sg_sums = tg_buf + K;            // [rpt] simdgroup sum_sq
-    threadgroup float* tg_inv_rms = tg_buf + K + rpt;      // [1]  inv_rms
-    threadgroup float* tg_dot_val = tg_buf + K + rpt + 1u; // [rpt] per-row logit
-    // tg_dot_idx reuses memory after tg_dot_val (uint reinterpret)
-    threadgroup uint* tg_dot_idx =
-        (threadgroup uint*)(tg_buf + K + rpt + 1u + rpt);  // [rpt]
+    if (GEMVF_BATCH_IN_TG) {
+        // ── BATCH_IN_TG path: B separate norms + B dot products per TG ──
+        //
+        // TG memory layout (B tokens, all float unless noted):
+        //   [0 .. B*K-1]                       x_norms[0..B-1]  [B*K]
+        //   [B*K .. B*K+rpt-1]                 sg_sums (reused) [rpt]
+        //   [B*K+rpt]                          inv_rms (reused) [1]
+        //   [B*K+rpt+1 .. B*K+rpt+1+B*rpt-1]  dot_vals         [B*rpt]
+        //   [B*K+rpt+1+B*rpt ..]  (uint cast)  dot_idxs         [B*rpt]
+        threadgroup float* tg_sg_sums = tg_buf + B * K;
+        threadgroup float* tg_inv_rms = tg_buf + B * K + rpt;
+        threadgroup float* tg_dot_val = tg_buf + B * K + rpt + 1u;
+        threadgroup uint*  tg_dot_idx = (threadgroup uint*)(tg_buf + B * K + rpt + 1u + B * rpt);
 
-    // ── Phase 1: RMSNorm — identical logic to gemvf_bf16 RMSNORM mode ────
-    {
-        float partial_sq = 0.0f;
-        for (uint k = tid; k < K; k += tg_size) {
-            float v = x[k];
-            tg_x[k] = v;
-            partial_sq = fma(v, v, partial_sq);
+        // ── Phase 1: B sequential RMSNorm passes ─────────────────────────
+        for (uint bb = 0u; bb < B; ++bb) {
+            threadgroup float* tg_xb  = tg_buf + bb * K;
+            device const float* x_row = x + bb * K;
+            float partial_sq = 0.0f;
+            for (uint k = tid; k < K; k += tg_size) {
+                float v = x_row[k];
+                tg_xb[k] = v;
+                partial_sq = fma(v, v, partial_sq);
+            }
+            float sg_sq = simd_sum(partial_sq);
+            if (simd_lane == 0u) tg_sg_sums[simd_id] = sg_sq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float total_sq = 0.0f;
+                for (uint s = 0u; s < rpt; ++s) total_sq += tg_sg_sums[s];
+                tg_inv_rms[0] = rsqrt(total_sq / float(K) + GEMVF_RN_EPS);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float inv_rms = tg_inv_rms[0];
+            for (uint k = tid; k < K; k += tg_size) {
+                float wi = bf16_to_f32_bits(norm_w[k]);
+                tg_xb[k] = tg_xb[k] * inv_rms * (1.0f + wi);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        float sg_sq = simd_sum(partial_sq);
+
+        // ── Phase 2: B dot products — W row loaded once, reused ──────────
+        uint n = n_start + simd_id;
+        device const bfloat* W_row = (n < N_vocab) ? W + n * K : W;  // safe ptr
+        for (uint bb = 0u; bb < B; ++bb) {
+            float logit_val = -INFINITY;
+            if (n < N_vocab) {
+                logit_val = gemvf_dot_tg(W_row, tg_buf + bb * K, K, simd_lane);
+                if (simd_lane == 0u && GEMVF_EMIT_LOGITS)
+                    logits[bb * N_vocab + n] = logit_val;
+            }
+            if (simd_lane == 0u) {
+                tg_dot_val[bb * rpt + simd_id] = logit_val;
+                tg_dot_idx[bb * rpt + simd_id] = n;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // ── Phase 3: Per-TG argmax for each b ────────────────────────────
+        if (tid == 0u) {
+            for (uint bb = 0u; bb < B; ++bb) {
+                float best_val = tg_dot_val[bb * rpt];
+                uint  best_idx = tg_dot_idx[bb * rpt];
+                for (uint s = 1u; s < rpt; ++s) {
+                    float v = tg_dot_val[bb * rpt + s];
+                    uint  i = tg_dot_idx[bb * rpt + s];
+                    if (v > best_val || (v == best_val && i < best_idx)) {
+                        best_val = v;
+                        best_idx = i;
+                    }
+                }
+                partial_vals[bb * N_TG + tg_id] = best_val;
+                partial_idxs[bb * N_TG + tg_id] = best_idx;
+            }
+        }
+    } else {
+        // ── B=1 path (unchanged) ─────────────────────────────────────────
+        //
+        // TG memory layout (B=1):
+        //   [0 .. K-1]            x_norm    [K]
+        //   [K .. K+rpt-1]        sg_sums   [rpt]
+        //   [K+rpt]               inv_rms   [1]
+        //   [K+rpt+1 .. K+2*rpt]  dot_vals  [rpt]
+        //   [K+2*rpt+1 ..] (uint) dot_idxs  [rpt]
+        threadgroup float* tg_x       = tg_buf;
+        threadgroup float* tg_sg_sums = tg_buf + K;
+        threadgroup float* tg_inv_rms = tg_buf + K + rpt;
+        threadgroup float* tg_dot_val = tg_buf + K + rpt + 1u;
+        threadgroup uint*  tg_dot_idx =
+            (threadgroup uint*)(tg_buf + K + rpt + 1u + rpt);
+
+        // ── Phase 1: RMSNorm ─────────────────────────────────────────────
+        {
+            float partial_sq = 0.0f;
+            for (uint k = tid; k < K; k += tg_size) {
+                float v = x[k];
+                tg_x[k] = v;
+                partial_sq = fma(v, v, partial_sq);
+            }
+            float sg_sq = simd_sum(partial_sq);
+            if (simd_lane == 0u) {
+                tg_sg_sums[simd_id] = sg_sq;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                float total_sq = 0.0f;
+                for (uint s = 0u; s < rpt; ++s) {
+                    total_sq += tg_sg_sums[s];
+                }
+                tg_inv_rms[0] = rsqrt(total_sq / float(K) + GEMVF_RN_EPS);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float inv_rms = tg_inv_rms[0];
+            for (uint k = tid; k < K; k += tg_size) {
+                float wi = bf16_to_f32_bits(norm_w[k]);
+                tg_x[k] = tg_x[k] * inv_rms * (1.0f + wi);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // ── Phase 2: GEMV dot per simdgroup ──────────────────────────────
+        uint n = n_start + simd_id;
+        float logit_val = -INFINITY;
+        if (n < N_vocab) {
+            device const bfloat* W_row = W + n * K;
+            logit_val = gemvf_dot_tg(W_row, tg_x, K, simd_lane);
+
+            if (simd_lane == 0u && GEMVF_EMIT_LOGITS) {
+                logits[n] = logit_val;
+            }
+        }
+
+        // ── Phase 3: Per-TG max+argmax across rpt rows ───────────────────
         if (simd_lane == 0u) {
-            tg_sg_sums[simd_id] = sg_sq;
+            tg_dot_val[simd_id] = logit_val;
+            tg_dot_idx[simd_id] = n;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid == 0u) {
-            float total_sq = 0.0f;
-            for (uint s = 0u; s < rpt; ++s) {
-                total_sq += tg_sg_sums[s];
+            float best_val = tg_dot_val[0];
+            uint  best_idx = tg_dot_idx[0];
+            for (uint s = 1u; s < rpt; ++s) {
+                float v = tg_dot_val[s];
+                uint  i = tg_dot_idx[s];
+                if (v > best_val || (v == best_val && i < best_idx)) {
+                    best_val = v;
+                    best_idx = i;
+                }
             }
-            tg_inv_rms[0] = rsqrt(total_sq / float(K) + GEMVF_RN_EPS);
+            partial_vals[tg_id] = best_val;
+            partial_idxs[tg_id] = best_idx;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float inv_rms = tg_inv_rms[0];
-        for (uint k = tid; k < K; k += tg_size) {
-            float wi = bf16_to_f32_bits(norm_w[k]);
-            tg_x[k] = tg_x[k] * inv_rms * (1.0f + wi);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // ── Phase 2: GEMV dot per simdgroup ──────────────────────────────────
-    uint n = n_start + simd_id;
-    float logit_val = -INFINITY;
-    if (n < N_vocab) {
-        device const bfloat* W_row = W + n * K;
-        logit_val = gemvf_dot_tg(W_row, tg_x, K, simd_lane);
-
-        if (simd_lane == 0u && GEMVF_EMIT_LOGITS) {
-            logits[n] = logit_val;
-        }
-    }
-
-    // ── Phase 3: Per-TG max+argmax across rpt rows ───────────────────────
-    if (simd_lane == 0u) {
-        tg_dot_val[simd_id] = logit_val;
-        tg_dot_idx[simd_id] = n;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (tid == 0u) {
-        float best_val = tg_dot_val[0];
-        uint  best_idx = tg_dot_idx[0];
-        for (uint s = 1u; s < rpt; ++s) {
-            float v = tg_dot_val[s];
-            uint  i = tg_dot_idx[s];
-            if (v > best_val || (v == best_val && i < best_idx)) {
-                best_val = v;
-                best_idx = i;
-            }
-        }
-        partial_vals[tg_id] = best_val;
-        partial_idxs[tg_id] = best_idx;
     }
 }
 
@@ -602,13 +742,26 @@ kernel void gemvf_splitk_p1(
     uint rpt = (uint)GEMVF_ROWS_PER_TG;
     uint S   = (uint)GEMVF_SPLITK_S;
 
-    // Decode: tg_id = s * (B * n_tgs) + b * n_tgs + tg_in_batch
-    uint n_tgs  = (N + rpt - 1u) / rpt;
-    uint s_idx  = tg_id / (B * n_tgs);
-    uint rem    = tg_id % (B * n_tgs);
-    uint b      = rem / n_tgs;
-    uint n      = (rem % n_tgs) * rpt + simd_id;
-
+    // ── Decode TG id ─────────────────────────────────────────────────────
+    // BATCH_IN_TG=false (default):
+    //   grid = (n_tgs * B * S, 1, 1)
+    //   tg_id = s * (B * n_tgs) + b * n_tgs + tg_in_batch
+    // BATCH_IN_TG=true:
+    //   grid = (n_tgs * S, 1, 1)
+    //   tg_id = s * n_tgs + tg_in_slice; inner B loop for dot products.
+    uint n_tgs = (N + rpt - 1u) / rpt;
+    uint s_idx, b_start, n_base;
+    if (GEMVF_BATCH_IN_TG) {
+        s_idx   = tg_id / n_tgs;
+        n_base  = (tg_id % n_tgs) * rpt;
+        b_start = 0u;
+    } else {
+        s_idx   = tg_id / (B * n_tgs);
+        uint rem = tg_id % (B * n_tgs);
+        b_start = rem / n_tgs;
+        n_base  = (rem % n_tgs) * rpt;
+    }
+    uint n = n_base + simd_id;
     if (n >= N) return;
 
     // K-slice range  [k_start, k_end)
@@ -618,28 +771,32 @@ kernel void gemvf_splitk_p1(
     uint k_end   = min(k_start + K_per_slice, K);
     uint K_slice = k_end - k_start;
 
-    // Dot product over the slice using 2×bfloat4 unroll
-    device const bfloat* W_row = W + n * K + k_start;
-    device const float*  x_row = x + b * K + k_start;
-    float dot_acc = 0.0f;
-    uint K_main = (K_slice >> 8u) << 8u;
-    for (uint k_base = 0u; k_base < K_main; k_base += 256u) {
-        uint k = k_base + simd_lane * 8u;
-        bfloat4 w0 = *((device const bfloat4*)(W_row + k));
-        bfloat4 w1 = *((device const bfloat4*)(W_row + k + 4u));
-        float4  x0 = *((device const float4*)(x_row + k));
-        float4  x1 = *((device const float4*)(x_row + k + 4u));
-        dot_acc += dot(float4(w0), x0) + dot(float4(w1), x1);
-    }
-    for (uint k = K_main + simd_lane; k < K_slice; k += 32u) {
-        dot_acc = fma(float(W_row[k]), x_row[k], dot_acc);
-    }
+    uint b_hi = GEMVF_BATCH_IN_TG ? B : b_start + 1u;
 
-    // simd_sum must be called uniformly by all lanes
-    float partial = simd_sum(dot_acc);
-    if (simd_lane == 0u) {
-        // partials layout: [S][B][N]
-        partials[s_idx * B * N + b * N + n] = partial;
+    // W row for this n (same for all b; loaded once per TG when BATCH_IN_TG=true)
+    device const bfloat* W_row = W + n * K + k_start;
+
+    for (uint bb = b_start; bb < b_hi; ++bb) {
+        device const float* x_row = x + bb * K + k_start;
+        float dot_acc = 0.0f;
+        uint K_main = (K_slice >> 8u) << 8u;
+        for (uint k_base = 0u; k_base < K_main; k_base += 256u) {
+            uint k = k_base + simd_lane * 8u;
+            bfloat4 w0 = *((device const bfloat4*)(W_row + k));
+            bfloat4 w1 = *((device const bfloat4*)(W_row + k + 4u));
+            float4  x0 = *((device const float4*)(x_row + k));
+            float4  x1 = *((device const float4*)(x_row + k + 4u));
+            dot_acc += dot(float4(w0), x0) + dot(float4(w1), x1);
+        }
+        for (uint k = K_main + simd_lane; k < K_slice; k += 32u) {
+            dot_acc = fma(float(W_row[k]), x_row[k], dot_acc);
+        }
+        // simd_sum must be called uniformly by all lanes in the simdgroup
+        float partial = simd_sum(dot_acc);
+        if (simd_lane == 0u) {
+            // partials layout: [S][B][N]
+            partials[s_idx * B * N + bb * N + n] = partial;
+        }
     }
 }
 

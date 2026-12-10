@@ -155,7 +155,8 @@ def dispatch_decode(dev, proj_buf, conv_w, A_log, dt_bias, norm_w,
     out   = np.zeros((T, H * DV), dtype=np.float32)
 
     fc = _FC_SAVE if save_step_states else _FC_NOSAVE
-    tg_sz = (3 * DK + 2) * 4   # 1544 bytes
+    # 128-thread TG layout: tg_q[128]+tg_k[128]+tg_v[128]+tg_extra[8]+tg_norm[4]
+    tg_sz = (3 * DK + 8 + 4) * 4   # 1648 bytes
 
     if save_step_states and T > 1:
         step_states = np.zeros((T-1, H, DK, DV), dtype=np.float32)
@@ -427,7 +428,7 @@ class TestDecodeTiming:
                              dummy_st, dummy_st],
                     grid=(H, 1, 1), threadgroup=(DV, 1, 1),
                     constants=_FC_NOSAVE,
-                    threadgroup_memory=[(3*DK+2)*4],
+                    threadgroup_memory=[(3 * DK + 8 + 4) * 4],
                     outputs=[5, 6, 7], dispatch_threadgroups=True,
                 )
                 times.append(ms)
@@ -585,6 +586,247 @@ class TestPrefillTiming:
             "gdnf_prefill_chunked T=%d: best=%.3f ms "
             "(other agents also use GPU so numbers are noisy)",
             T, best)
+
+
+# ---------------------------------------------------------------------------
+# gdnf_prefill_v2 dispatch helper
+# ---------------------------------------------------------------------------
+
+def dispatch_prefill_v2(dev, qkv_conv, g, beta, state, T):
+    """
+    Run gdnf_prefill_v2.
+    grid=(DV//32, H, 1)=(4,16,1) threadgroups, threadgroup=(32,4,1).
+    Returns (o [T,H,DV], updated state).
+    """
+    o_out = np.zeros((T, H, DV), dtype=np.float32)
+    T_buf = np.array([T], dtype=np.uint32)
+    dev.dispatch(
+        "gdnf_prefill_v2",
+        buffers=[qkv_conv, g, beta, state, o_out, T_buf],
+        grid=(DV // 32, H, 1),
+        threadgroup=(32, 4, 1),
+        constants=_FC_GDN,
+        outputs=[3, 4],
+        dispatch_threadgroups=True,
+    )
+    return o_out, state
+
+
+# ---------------------------------------------------------------------------
+# gdnf_decode_v2 dispatch helper
+# ---------------------------------------------------------------------------
+
+def dispatch_decode_v2(dev, proj_buf, conv_w, A_log, dt_bias, norm_w,
+                       conv_state, gdn_state, T):
+    """
+    Run gdnf_decode_v2.
+    grid=(H,1,1) threadgroups, threadgroup=(1024,1,1), tg_mem=1680 bytes.
+    Returns (out [T,H*DV], updated conv_state, updated gdn_state).
+    """
+    T_buf = np.array([T], dtype=np.uint32)
+    out   = np.zeros((T, H * DV), dtype=np.float32)
+    dummy = np.zeros(1, dtype=np.float32)
+    # tg_mem: tg_q[128]+tg_k[128]+tg_v[128]+tg_extra[4]+tg_rms[32] = 420 floats = 1680 bytes
+    tg_sz = (3 * DK + 4 + 32) * 4   # 1680 bytes
+    dev.dispatch(
+        "gdnf_decode_v2",
+        buffers=[proj_buf, conv_w, A_log, dt_bias, norm_w,
+                 conv_state, gdn_state, out, T_buf, dummy, dummy],
+        grid=(H, 1, 1), threadgroup=(1024, 1, 1),
+        constants=_FC_NOSAVE,
+        threadgroup_memory=[tg_sz],
+        outputs=[5, 6, 7],
+        dispatch_threadgroups=True,
+    )
+    return out, conv_state, gdn_state
+
+
+# ---------------------------------------------------------------------------
+# Tests: gdnf_prefill_v2 correctness
+# ---------------------------------------------------------------------------
+
+class TestPrefillV2Correctness:
+    @pytest.mark.parametrize("T", [1, 7, 64, 512, 2048])
+    @pytest.mark.parametrize("nonzero_state", [False, True])
+    def test_prefill_v2_vs_fp64(self, dev, T, nonzero_state):
+        """
+        gdnf_prefill_v2 output + state vs fp64 NumPy reference.
+        Target: max_abs < 1e-3 (same bar as chunked).
+        """
+        rng = np.random.default_rng(seed=T * 1013 + (99 if nonzero_state else 7))
+        qkv_conv = rng.standard_normal((T, 6144)).astype(np.float32) * 0.3
+        g    = rng.uniform(-2.0, -0.1, (T, H)).astype(np.float32)
+        beta = rng.uniform(0.1, 0.9,  (T, H)).astype(np.float32)
+        init_state = (_rand_state(rng) if nonzero_state
+                      else np.zeros((H, DK, DV), dtype=np.float32))
+
+        q_np = qkv_conv[:, :H*DK].reshape(1, T, H, DK)
+        k_np = qkv_conv[:, H*DK:2*H*DK].reshape(1, T, H, DK)
+        v_np = qkv_conv[:, 2*H*DK:].reshape(1, T, H, DV)
+        ref64_out, ref64_state = np_gdn_recurrent(
+            q_np.astype(np.float64), k_np.astype(np.float64),
+            v_np.astype(np.float64), g[np.newaxis].astype(np.float64),
+            beta[np.newaxis].astype(np.float64),
+            initial_state=init_state[np.newaxis].astype(np.float64),
+            output_final_state=True)
+        ref64_out   = ref64_out[0].astype(np.float32)
+        ref64_state = ref64_state[0].astype(np.float32)
+
+        v2_state = init_state.copy()
+        v2_out, v2_state = dispatch_prefill_v2(dev, qkv_conv, g, beta, v2_state, T)
+
+        out_err   = float(np.abs(v2_out   - ref64_out).max())
+        state_err = float(np.abs(v2_state - ref64_state).max())
+        logger.info("prefill_v2 T=%d init=%s: out=%.3e state=%.3e",
+                    T, "nz" if nonzero_state else "zero", out_err, state_err)
+        np.testing.assert_allclose(v2_out, ref64_out, rtol=0, atol=1e-3,
+                                   err_msg=f"prefill_v2 output T={T}")
+        np.testing.assert_allclose(v2_state, ref64_state, rtol=0, atol=1e-3,
+                                   err_msg=f"prefill_v2 state T={T}")
+
+
+# ---------------------------------------------------------------------------
+# Tests: gdnf_decode_v2 correctness
+# ---------------------------------------------------------------------------
+
+class TestDecodeV2Correctness:
+    @pytest.mark.parametrize("T", [1, 2, 3, 4])
+    def test_decode_v2_vs_v0_chain(self, dev, T):
+        """gdnf_decode_v2 T=T output must match v0 4-kernel chain within atol=5e-5."""
+        rng = np.random.default_rng(seed=T * 1009 + 42)
+        proj = _rand_proj(T, rng)
+        conv_w, A_log, dt_bias, norm_w = _make_weights(rng)
+        conv_state_ref = _rand_conv_state(rng)
+        gdn_state_ref  = _rand_state(rng)
+
+        conv_state_v0 = conv_state_ref.copy()
+        gdn_state_v0  = gdn_state_ref.copy()
+        ref_out, _, _ = run_v0_chain(dev, proj.copy(), conv_w, A_log, dt_bias,
+                                     norm_w, conv_state_v0, gdn_state_v0, T)
+
+        conv_state_v2 = conv_state_ref.copy()
+        gdn_state_v2  = gdn_state_ref.copy()
+        v2_out, _, _ = dispatch_decode_v2(
+            dev, proj.copy(), conv_w, A_log, dt_bias, norm_w,
+            conv_state_v2, gdn_state_v2, T)
+        v2_3d = v2_out.reshape(T, H, DV)
+
+        max_err = float(np.abs(v2_3d - ref_out).max())
+        logger.info("decode_v2 T=%d vs v0 chain: max_abs_err=%.3e", T, max_err)
+        np.testing.assert_allclose(v2_3d, ref_out, rtol=0, atol=5e-5,
+                                   err_msg=f"decode_v2 T={T} vs v0 chain")
+
+
+# ---------------------------------------------------------------------------
+# Tests: v2 timing + vs-v0 comparison table
+# ---------------------------------------------------------------------------
+
+class TestV2Timing:
+    """
+    Back-to-back timing table: v0 / gdnf_decode_v2 / gdnf_prefill_v2 / chunked.
+    """
+
+    def test_decode_v2_timing(self, dev):
+        """Log gdnf_decode_v2 timing for T=1."""
+        rng = np.random.default_rng(seed=0)
+        conv_w, A_log, dt_bias, norm_w = _make_weights(rng)
+        proj = _rand_proj(1, rng)
+        cs   = _rand_conv_state(rng)
+        gs   = _rand_state(rng)
+        dummy = np.zeros(1, dtype=np.float32)
+        tg_sz = (3 * DK + 4 + 32) * 4
+
+        # Warm-up
+        dispatch_decode_v2(dev, proj.copy(), conv_w, A_log, dt_bias, norm_w,
+                           cs.copy(), gs.copy(), 1)
+
+        # v0 decode timing
+        v0_times = []
+        for _ in range(10):
+            T_buf = np.array([1], dtype=np.uint32)
+            out = np.zeros((1, H * DV), dtype=np.float32)
+            ms = dev.dispatch(
+                "gdnf_decode",
+                buffers=[proj.copy(), conv_w, A_log, dt_bias, norm_w,
+                         cs.copy(), gs.copy(), out, T_buf, dummy, dummy],
+                grid=(H, 1, 1), threadgroup=(DV, 1, 1),
+                constants=_FC_NOSAVE,
+                threadgroup_memory=[(3 * DK + 8 + 4) * 4],
+                outputs=[5, 6, 7], dispatch_threadgroups=True,
+            )
+            v0_times.append(ms)
+
+        # decode_v2 timing
+        v2_times = []
+        for _ in range(10):
+            T_buf = np.array([1], dtype=np.uint32)
+            out = np.zeros((1, H * DV), dtype=np.float32)
+            ms = dev.dispatch(
+                "gdnf_decode_v2",
+                buffers=[proj.copy(), conv_w, A_log, dt_bias, norm_w,
+                         cs.copy(), gs.copy(), out, T_buf, dummy, dummy],
+                grid=(H, 1, 1), threadgroup=(1024, 1, 1),
+                constants=_FC_NOSAVE,
+                threadgroup_memory=[tg_sz],
+                outputs=[5, 6, 7], dispatch_threadgroups=True,
+            )
+            v2_times.append(ms)
+
+        logger.info(
+            "DECODE T=1 timing (best of 10):\n"
+            "  gdnf_decode    : %.4f ms\n"
+            "  gdnf_decode_v2 : %.4f ms",
+            min(v0_times), min(v2_times))
+
+    @pytest.mark.parametrize("T", [128, 512, 2048])
+    def test_prefill_v2_timing(self, dev, T):
+        """Log gdnf_prefill_v2 timing vs gdnf_prefill_chunked."""
+        rng = np.random.default_rng(seed=T + 100)
+        qkv_conv = rng.standard_normal((T, 6144)).astype(np.float32) * 0.3
+        g    = rng.uniform(-2.0, -0.1, (T, H)).astype(np.float32)
+        beta = rng.uniform(0.1, 0.9,  (T, H)).astype(np.float32)
+        state = np.zeros((H, DK, DV), dtype=np.float32)
+        T_buf = np.array([T], dtype=np.uint32)
+
+        # Warm-up both kernels
+        dispatch_prefill_v2(dev, qkv_conv, g, beta, state.copy(), T)
+        dispatch_prefill(dev, qkv_conv, g, beta, state.copy(), T)
+
+        # chunked timing
+        C_chunk = 16
+        tg_sz_ch = (3*C_chunk + 2*C_chunk*C_chunk + C_chunk*DK) * 4
+        ch_times = []
+        for _ in range(10):
+            s = state.copy()
+            o = np.zeros((T, H, DV), dtype=np.float32)
+            ms = dev.dispatch(
+                "gdnf_prefill_chunked",
+                buffers=[qkv_conv, g, beta, s, o, T_buf],
+                grid=(H, 1, 1), threadgroup=(DV, 1, 1),
+                constants=_FC_GDN, threadgroup_memory=[tg_sz_ch],
+                outputs=[3, 4], dispatch_threadgroups=True,
+            )
+            ch_times.append(ms)
+
+        # v2 timing
+        v2_times = []
+        for _ in range(10):
+            s = state.copy()
+            o = np.zeros((T, H, DV), dtype=np.float32)
+            ms = dev.dispatch(
+                "gdnf_prefill_v2",
+                buffers=[qkv_conv, g, beta, s, o, T_buf],
+                grid=(DV // 32, H, 1), threadgroup=(32, 4, 1),
+                constants=_FC_GDN, outputs=[3, 4],
+                dispatch_threadgroups=True,
+            )
+            v2_times.append(ms)
+
+        logger.info(
+            "PREFILL T=%d timing (best of 10):\n"
+            "  gdnf_prefill_chunked : %.3f ms\n"
+            "  gdnf_prefill_v2      : %.3f ms",
+            T, min(ch_times), min(v2_times))
 
 
 @skip_model

@@ -904,6 +904,300 @@ class TestArgmaxReduce:
 
 
 # ---------------------------------------------------------------------------
+# BATCH_IN_TG dispatch helpers (FC 27=True)
+# ---------------------------------------------------------------------------
+
+def dispatch_gemvf_bit(
+    dev,
+    W_segs: list,
+    x: np.ndarray,          # [B, K]
+    norm_w: np.ndarray,     # [K] uint16
+    N_total: int,
+    K: int,
+    B: int,
+    input_mode: int,
+    accumulate: bool,
+    y_init: Optional[np.ndarray] = None,
+    fuse_swiglu_out: bool = False,
+) -> tuple[np.ndarray, float]:
+    """gemvf_bf16 with GEMVF_BATCH_IN_TG=true.
+
+    Grid = (n_tgs, 1, 1); one TG processes all B rows for its row-block.
+    TG memory for RMSNORM: (B*K + rpt + 1) * 4; for PLAIN: 4 bytes.
+    """
+    rows_per_tg = choose_rows_per_tg(K, N_total, input_mode, fuse_swiglu_out)
+    n_segs = len(W_segs)
+
+    W0 = W_segs[0]
+    W1 = W_segs[1] if n_segs >= 2 else W_segs[0]
+    W2 = W_segs[2] if n_segs >= 3 else W_segs[0]
+    W3 = W_segs[3] if n_segs >= 4 else W_segs[0]
+
+    N_seg = [W.shape[0] for W in W_segs]
+    while len(N_seg) < 4:
+        N_seg.append(0)
+    N0, N1, N2, N3 = [np.array([v], dtype=np.uint32) for v in N_seg]
+    N_total_buf = np.array([N_total], dtype=np.uint32)
+    K_buf       = np.array([K],       dtype=np.uint32)
+    B_buf       = np.array([B],       dtype=np.uint32)
+
+    y = (y_init.copy() if y_init is not None
+         else np.zeros((B, N_total), dtype=np.float32))
+
+    n_tgs = math.ceil(N_total / rows_per_tg)
+    # BATCH_IN_TG=true: TG mem = (B*K + rpt + 1) * 4 for RMSNORM, else 4
+    if input_mode == MODE_RMSNORM:
+        tg_mem = (B * K + rows_per_tg + 1) * 4
+    else:
+        tg_mem = 4
+
+    gpu_ms = dev.dispatch(
+        "gemvf_bf16",
+        buffers=[W0, x, norm_w, y, N0, N1, N2, N3,
+                 N_total_buf, K_buf, B_buf, W1, W2, W3],
+        grid=(n_tgs, 1, 1),          # no B factor — kernel loops internally
+        threadgroup=(rows_per_tg * 32, 1, 1),
+        constants={
+            20: input_mode,
+            21: accumulate,
+            22: n_segs,
+            23: rows_per_tg,
+            25: fuse_swiglu_out,
+            27: True,                # GEMVF_BATCH_IN_TG
+        },
+        threadgroup_memory=[tg_mem],
+        outputs=[3],
+        dispatch_threadgroups=True,
+    )
+    return y, gpu_ms
+
+
+def dispatch_splitk_bit(
+    dev,
+    W_u16: np.ndarray,
+    x: np.ndarray,          # [B, K]
+    N: int,
+    K: int,
+    B: int,
+    S: int,
+    accumulate: bool,
+    y_init: Optional[np.ndarray] = None,
+) -> tuple[np.ndarray, float]:
+    """gemvf_splitk_p1+p2 with GEMVF_BATCH_IN_TG=true for p1.
+
+    Grid for p1 = (n_tgs * S, 1, 1); kernel loops over B.
+    """
+    rpt = 1
+    n_tgs = math.ceil(N / rpt)
+
+    N_buf = np.array([N], dtype=np.uint32)
+    K_buf = np.array([K], dtype=np.uint32)
+    B_buf = np.array([B], dtype=np.uint32)
+    partials = np.zeros((S, B, N), dtype=np.float32)
+
+    ms1 = dev.dispatch(
+        "gemvf_splitk_p1",
+        buffers=[W_u16, x, partials, N_buf, K_buf, B_buf],
+        grid=(n_tgs * S, 1, 1),      # no B factor — kernel loops internally
+        threadgroup=(rpt * 32, 1, 1),
+        constants={23: rpt, 26: S, 27: True},   # GEMVF_BATCH_IN_TG
+        outputs=[2],
+        dispatch_threadgroups=True,
+    )
+
+    y = (y_init.copy() if y_init is not None
+         else np.zeros((B, N), dtype=np.float32))
+    n_tgs_p2 = math.ceil(N * B / 256)
+    N_buf2 = np.array([N], dtype=np.uint32)
+    B_buf2 = np.array([B], dtype=np.uint32)
+
+    ms2 = dev.dispatch(
+        "gemvf_splitk_p2",
+        buffers=[partials, y, N_buf2, B_buf2],
+        grid=(n_tgs_p2, 1, 1),
+        threadgroup=(256, 1, 1),
+        constants={21: accumulate, 26: S},
+        outputs=[1],
+        dispatch_threadgroups=True,
+    )
+    return y, ms1 + ms2
+
+
+def dispatch_lmhead_t2(
+    dev,
+    W: np.ndarray,       # [N_vocab, K] uint16
+    x_b2: np.ndarray,   # [2*K] fp32 — two tokens concatenated
+    norm_w: np.ndarray, # [K] uint16
+    N_vocab: int,
+    K: int,
+) -> tuple[int, int, float]:
+    """Run gemvf_lmhead_argmax with BATCH_IN_TG=true for B=2.
+
+    Returns (argmax_tok0, argmax_tok1, gpu_ms_total).
+    partial layout: [B=2][N_TG], first N_TG for tok-0, next N_TG for tok-1.
+    """
+    rows_per_tg = 8
+    n_tg = math.ceil(N_vocab / rows_per_tg)
+    B = 2
+    # TG mem = (B*K + rpt + 1 + 2*B*rpt) * 4
+    tg_mem = (B * K + rows_per_tg + 1 + 2 * B * rows_per_tg) * 4
+
+    partial_vals = np.zeros(B * n_tg, dtype=np.float32)
+    partial_idxs = np.zeros(B * n_tg, dtype=np.uint32)
+    logits_dummy = np.zeros(1, dtype=np.float32)
+
+    N_vocab_buf = np.array([N_vocab], dtype=np.uint32)
+    K_buf       = np.array([K],       dtype=np.uint32)
+    N_TG_buf    = np.array([n_tg],    dtype=np.uint32)
+    B_buf       = np.array([B],       dtype=np.uint32)
+
+    ms_lm = dev.dispatch(
+        "gemvf_lmhead_argmax",
+        buffers=[W, x_b2, norm_w, partial_vals, partial_idxs, logits_dummy,
+                 N_vocab_buf, K_buf, N_TG_buf, B_buf],
+        grid=(n_tg, 1, 1),
+        threadgroup=(rows_per_tg * 32, 1, 1),
+        constants={23: rows_per_tg, 24: False, 27: True},   # BATCH_IN_TG
+        threadgroup_memory=[tg_mem],
+        outputs=[3, 4],
+        dispatch_threadgroups=True,
+    )
+
+    # Reduce tok-0: partial_vals[0 .. n_tg)
+    pv0 = partial_vals[:n_tg].copy()
+    pi0 = partial_idxs[:n_tg].copy()
+    idx0, ms0 = dispatch_argmax_reduce(dev, pv0, pi0)
+
+    # Reduce tok-1: partial_vals[n_tg .. 2*n_tg)
+    pv1 = partial_vals[n_tg:].copy()
+    pi1 = partial_idxs[n_tg:].copy()
+    idx1, ms1 = dispatch_argmax_reduce(dev, pv1, pi1)
+
+    return int(idx0), int(idx1), ms_lm + ms0 + ms1
+
+
+# ---------------------------------------------------------------------------
+# BATCH_IN_TG batch-invariance tests (FC 27 = True)
+# ---------------------------------------------------------------------------
+class TestBatchInTG:
+    """GEMVF_BATCH_IN_TG=true: each row must be BITWISE IDENTICAL to a B=1 call.
+
+    One threadgroup handles all B tokens for its row block; W is loaded once and
+    reused across B accumulators with the same lane assignment + reduction order
+    as the B=1 path.  np.array_equal (not allclose) is used to verify this.
+    """
+
+    @pytest.mark.parametrize("K,mode,accum,fuse_swiglu_out", [
+        (1024, MODE_PLAIN,   False, False),
+        (1024, MODE_PLAIN,   True,  False),
+        (1024, MODE_RMSNORM, False, False),
+        (1024, MODE_RMSNORM, True,  False),
+        (1024, MODE_PLAIN,   False, True),   # FUSE_SWIGLU_OUT
+        (1024, MODE_PLAIN,   True,  True),   # FUSE_SWIGLU_OUT + ACCUMULATE
+        (2048, MODE_PLAIN,   False, False),
+        (2048, MODE_RMSNORM, False, False),
+    ])
+    def test_bit_gemvf_batch_invariance(self, dev, K, mode, accum, fuse_swiglu_out):
+        """B=2 BATCH_IN_TG=true must be bitwise identical to 2×B=1 results."""
+        N = 1024
+        B = 2
+        rng = np.random.default_rng(
+            seed=(K * 17 + mode * 3 + int(accum) + int(fuse_swiglu_out) * 100 + 999))
+        norm_w_u16, _ = make_weights((K,), rng)
+
+        if fuse_swiglu_out:
+            W_gate_u16, _ = make_weights((N, K), rng)
+            W_up_u16,   _ = make_weights((N, K), rng)
+            W_segs = [W_gate_u16, W_up_u16]
+        else:
+            W_u16, _ = make_weights((N, K), rng)
+            W_segs = [W_u16]
+
+        xs = [rng.standard_normal((1, K)).astype(np.float32) for _ in range(B)]
+        x_b2 = np.concatenate(xs, axis=0)
+
+        biases = ([rng.standard_normal((1, N)).astype(np.float32) for _ in range(B)]
+                  if accum else [None] * B)
+        bias_b2 = (np.concatenate(biases, axis=0) if accum else None)
+
+        # B=2 BATCH_IN_TG dispatch
+        y_bit, _ = dispatch_gemvf_bit(dev, W_segs, x_b2, norm_w_u16, N, K, B,
+                                       mode, accum, y_init=bias_b2,
+                                       fuse_swiglu_out=fuse_swiglu_out)
+
+        # Two B=1 reference dispatches (normal path, BATCH_IN_TG=false)
+        y_b1_parts = []
+        for i in range(B):
+            y_i, _ = dispatch_gemvf(dev, W_segs, xs[i], norm_w_u16, N, K, 1,
+                                    mode, accum, y_init=biases[i],
+                                    fuse_swiglu_out=fuse_swiglu_out)
+            y_b1_parts.append(y_i.copy())
+
+        for i in range(B):
+            if not np.array_equal(y_bit[i], y_b1_parts[i][0]):
+                max_diff = float(np.max(np.abs(
+                    y_bit[i].astype(np.float64) - y_b1_parts[i][0].astype(np.float64))))
+                pytest.fail(
+                    f"BATCH_IN_TG gemvf invariance FAILED K={K} mode={mode} "
+                    f"accum={accum} fuse_swiglu_out={fuse_swiglu_out} "
+                    f"batch={i}: max_diff={max_diff:.6e} (must be ZERO)")
+
+    @pytest.mark.parametrize("N,K,S", [
+        (1024, 2048, 4),
+        (1024, 3584, 4),
+    ])
+    def test_bit_splitk_batch_invariance(self, dev, N, K, S):
+        """splitk_p1 BATCH_IN_TG=true: B=2 must equal 2×B=1."""
+        B = 2
+        rng = np.random.default_rng(seed=(K * 23 + S * 11 + 999))
+        W_u16, _ = make_weights((N, K), rng)
+        xs = [rng.standard_normal((1, K)).astype(np.float32) for _ in range(B)]
+        x_b2 = np.concatenate(xs, axis=0)
+
+        y_bit, _ = dispatch_splitk_bit(dev, W_u16, x_b2, N, K, B, S, False)
+
+        y_b1_parts = []
+        for i in range(B):
+            y_i, _ = dispatch_splitk(dev, W_u16, xs[i], N, K, 1, S, False)
+            y_b1_parts.append(y_i.copy())
+
+        for i in range(B):
+            if not np.array_equal(y_bit[i], y_b1_parts[i][0]):
+                max_diff = float(np.max(np.abs(
+                    y_bit[i].astype(np.float64) - y_b1_parts[i][0].astype(np.float64))))
+                pytest.fail(
+                    f"BATCH_IN_TG splitk invariance FAILED N={N} K={K} S={S} "
+                    f"batch={i}: max_diff={max_diff:.6e} (must be ZERO)")
+
+    def test_bit_lmhead_t2_batch_invariance(self, dev):
+        """lmhead BATCH_IN_TG=true B=2: each token's argmax matches B=1."""
+        N_vocab, K = 1024, 1024   # small for speed
+        B = 2
+        rng = np.random.default_rng(seed=42)
+        W_u16, _ = make_weights((N_vocab, K), rng)
+        norm_w_u16, _ = make_weights((K,), rng)
+
+        # B=1 reference for each token
+        x_list = [rng.standard_normal((K,)).astype(np.float32) for _ in range(B)]
+        ref_argmax = []
+        for x_raw in x_list:
+            pv, pi, _, _ = dispatch_lmhead(dev, W_u16, x_raw, norm_w_u16,
+                                            N_vocab, K)
+            idx, _ = dispatch_argmax_reduce(dev, pv, pi)
+            ref_argmax.append(int(idx))
+
+        # B=2 BATCH_IN_TG dispatch
+        x_b2 = np.concatenate(x_list, axis=0)   # [2*K]
+        idx0, idx1, _ = dispatch_lmhead_t2(dev, W_u16, x_b2, norm_w_u16, N_vocab, K)
+        got = [idx0, idx1]
+
+        for i in range(B):
+            assert got[i] == ref_argmax[i], (
+                f"lmhead T2 BATCH_IN_TG tok={i}: got {got[i]}, "
+                f"expected {ref_argmax[i]} (must be bitwise identical to B=1)")
+
+
+# ---------------------------------------------------------------------------
 # Real-checkpoint test (skipped if model absent)
 # ---------------------------------------------------------------------------
 @skip_model

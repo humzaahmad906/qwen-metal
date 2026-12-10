@@ -292,3 +292,178 @@ kernel void gdnf_prefill_chunked(
         state[state_base + dk * DV + j] = S_col[dk];
     }
 }
+
+/*
+ * gdnf_prefill_v2 — 1024-thread sequential GDN recurrence (no spill).
+ *
+ * Adapted from MLX's packed Dk=128 gated-delta kernel
+ * (mlx/backend/metal/kernels/gated_delta_update.h, gated_delta_step_packed_btree
+ *  in mlx_vlm/models/qwen3_5/gated_delta.py).
+ * MLX source: Apple MLX (MIT License, Copyright © 2024 Apple Inc.).
+ * See THIRD_PARTY_NOTICES.md for the full notice.
+ *
+ * Key design choices adapted from MLX's packed kernel:
+ *   - 4 lanes per DV row (lanes_per_row=4), 8 DV rows per simdgroup
+ *   - Each lane holds 32 DK state elements in registers (values_per_lane=32)
+ *   - Explicit 2-level butterfly for the DK reduction across the 4-lane row group
+ *   - Sequential T-token loop; parallelism is across all (H, DV) positions
+ *
+ * Differences from MLX:
+ *   - Our state layout: [H, DK, DV] (DK-major).  MLX uses [B, Hv, Dv, Dk].
+ *     Initial state load/writeback is non-contiguous in DK (stride DV=128)
+ *     but only happens once per kernel call; inner loop accesses are register-only.
+ *   - Our qkv_conv layout: [T, 6144] with [q|k|v] interleaved by head.
+ *   - g_buf [T, H] holds the actual per-token decay value g (≤0 fp32); we apply
+ *     exp(g) directly — no softplus needed (caller already computed g from a/dt).
+ *   - No L2-norm here: qkv_conv is already raw conv+silu output; L2-norm applied
+ *     inside (keeping the same math as gdnf_prefill_chunked buffer 0 contract).
+ *   - Output o_out [T, H, DV] is raw pre-gated-norm output.
+ *
+ * Grid / threadgroup  (dispatch_threadgroups=true):
+ *   Each threadgroup handles ONE head and ONE 32-DV tile (4 simdgroups × 8 rows).
+ *   grid        = (DV/32, H, 1)  = (4, 16, 1) for DV=128, H=16
+ *   threadgroup = (32, 4, 1)  → 128 threads per TG, 4 simdgroups covering 4×8 DV rows
+ *   Thread identity via [[threadgroup_position_in_grid]] (not thread_position_in_grid).
+ *
+ * ABI: same buffer slots and function constants as gdnf_prefill_chunked.
+ *   buffer 0 : qkv_conv [T, 6144]  (post-conv+silu, pre-L2norm)
+ *   buffer 1 : g_buf    [T, H]     (decay log, fp32, ≤0)
+ *   buffer 2 : beta_buf [T, H]
+ *   buffer 3 : state    [H,DK,DV]  (read+write)
+ *   buffer 4 : o_out    [T,H,DV]
+ *   buffer 5 : T_len
+ *
+ * grid dispatch (Python test helper):
+ *   grid=(DV//32, H, 1)=(4,16,1), threadgroup=(32,4,1), dispatch_threadgroups=True
+ *   threadgroup_memory not needed (all state in registers).
+ */
+
+#define V2_LANES_PER_ROW     4u
+#define V2_ROWS_PER_SG       8u    // 32 / V2_LANES_PER_ROW
+#define V2_VALUES_PER_LANE  32u    // DK / V2_LANES_PER_ROW = 128/4
+
+kernel void gdnf_prefill_v2(
+    device  const float*  qkv_conv [[buffer(0)]],
+    device  const float*  g_buf    [[buffer(1)]],
+    device  const float*  beta_buf [[buffer(2)]],
+    device        float*  state    [[buffer(3)]],
+    device        float*  o_out    [[buffer(4)]],
+    constant      uint&   T_len    [[buffer(5)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint3 tptg   [[thread_position_in_threadgroup]],
+    uint  lane   [[thread_index_in_simdgroup]])
+{
+    const uint H  = (uint)GDN_H_V;
+    const uint DK = (uint)GDN_DK;
+    const uint DV = (uint)GDN_DV;
+    const uint T  = T_len;
+
+    // Thread identity
+    // grid=(DV/32, H, 1) threadgroups; threadgroup=(32,4,1).
+    // tg_pos.x = which 32-DV tile (0..DV/32-1); tg_pos.y = head (0..H-1).
+    const uint dv_tile     = tg_pos.x;                          // 0..(DV/32-1)
+    const uint h           = tg_pos.y;                          // head 0..H-1
+    const uint sg_id       = tptg.y;                            // simdgroup 0..3 within TG
+    const uint row_in_sg   = lane / V2_LANES_PER_ROW;           // 0..7 within simdgroup
+    const uint lane_in_row = lane & (V2_LANES_PER_ROW - 1u);   // 0..3
+
+    // dv_idx: which DV element this thread is responsible for
+    const uint dv_idx = dv_tile * 32u + sg_id * V2_ROWS_PER_SG + row_in_sg;
+    // dk_base: which 32 DK values this lane owns
+    const uint dk_base = lane_in_row * V2_VALUES_PER_LANE;
+
+    // ── Load state[h, dk_base..dk_base+31, dv_idx] into registers ─────────
+    // State layout [H, DK, DV]: state[h*DK*DV + dk*DV + dv_idx]
+    // Access pattern: dk = dk_base+e for e=0..31, stride DV between elements (non-contig).
+    const uint state_stride = DV;
+    device float* state_h = state + h * DK * DV + dv_idx;  // row for this dv_idx
+    float st[V2_VALUES_PER_LANE];
+    for (uint e = 0u; e < V2_VALUES_PER_LANE; e++) {
+        st[e] = state_h[(dk_base + e) * state_stride];
+    }
+
+    // ── Strides into qkv_conv ─────────────────────────────────────────────
+    // q[t,h,dk] = qkv_conv[t*6144 + h*DK + dk]
+    // k[t,h,dk] = qkv_conv[t*6144 + H*DK + h*DK + dk]
+    // v[t,h,dv] = qkv_conv[t*6144 + 2*H*DK + h*DV + dv]
+    const uint QKV_STRIDE = 2u * H * DK + H * DV;  // = 6144
+    const uint q_base_h = h * DK + dk_base;        // start of q slice for this lane
+    const uint k_base_h = H * DK + h * DK + dk_base;
+    const uint v_base_h = 2u * H * DK + h * DV;
+
+    // ── Sequential token loop ─────────────────────────────────────────────
+    // 2-pass design (matches MLX read count: 2× k, 1× q per token):
+    //   Pass 1: read k once → decay state, accumulate kv_raw + kk_p in one loop.
+    //           Butterfly reduce → inv_k → kv_mem = kv_raw * inv_k → delta.
+    //   Pass 2: re-read k and q once → accumulate qq_p + unnorm_out, update state.
+    //           Butterfly reduce qq_p → inv_q; scale total output once.
+    // vs prior 3-pass version (3× k, 2× q): saves ~64 loads per lane per token.
+    for (uint t = 0u; t < T; t++) {
+        const uint qkv_off = t * QKV_STRIDE;
+        const float decay  = exp(g_buf[t * H + h]);
+        const float beta_t = beta_buf[t * H + h];
+
+        // ── Pass 1: decay state + accumulate kv_raw and kk_p ─────────────────
+        // Each lane reads its 32 k values once; decay, multiply into state and kk.
+        float kk_p = 0.f;
+        float part[8];
+        for (uint pb = 0u; pb < 8u; pb++) {
+            float acc = 0.f;
+            for (uint i = 0u; i < 4u; i++) {
+                uint  e    = pb * 4u + i;
+                float k_e  = qkv_conv[qkv_off + k_base_h + e];
+                kk_p      += k_e * k_e;
+                st[e]     *= decay;
+                acc       += st[e] * k_e;        // unnormalized kv contribution
+            }
+            part[pb] = acc;
+        }
+        // Butterfly: sum kk_p and kv_raw across the 4 lanes covering this DK range.
+        kk_p += simd_shuffle_xor(kk_p, 1u);
+        kk_p += simd_shuffle_xor(kk_p, 2u);
+        const float inv_k = rsqrt(kk_p + 1e-6f);
+
+        float kv_raw = ((part[0]+part[1])+(part[2]+part[3]))+((part[4]+part[5])+(part[6]+part[7]));
+        kv_raw += simd_shuffle_xor(kv_raw, 1u);
+        kv_raw += simd_shuffle_xor(kv_raw, 2u);
+        const float kv_mem = kv_raw * inv_k;    // scale once after reduction
+
+        const float v_dv  = qkv_conv[qkv_off + v_base_h + dv_idx];
+        const float delta = (v_dv - kv_mem) * beta_t;
+        // delta_k_scaled = delta * inv_k applied per-element in pass 2.
+
+        // ── Pass 2: state update + accumulate out_raw and qq_p ───────────────
+        // Reads k (2nd and final time) and q (1st and only time).
+        float qq_p = 0.f;
+        for (uint pb = 0u; pb < 8u; pb++) {
+            float acc2 = 0.f;
+            for (uint i = 0u; i < 4u; i++) {
+                uint  e    = pb * 4u + i;
+                float k_e  = qkv_conv[qkv_off + k_base_h + e];
+                float q_e  = qkv_conv[qkv_off + q_base_h + e];
+                qq_p      += q_e * q_e;
+                st[e]     += k_e * inv_k * delta;    // k_norm[e] * delta
+                acc2      += st[e] * q_e;             // unnormalized output
+            }
+            part[pb] = acc2;
+        }
+        // Butterfly: sum qq_p and out_raw; then apply inv_q once.
+        qq_p += simd_shuffle_xor(qq_p, 1u);
+        qq_p += simd_shuffle_xor(qq_p, 2u);
+        const float inv_q = rsqrt(qq_p + 1e-6f) * rsqrt((float)DK);
+
+        float out = ((part[0]+part[1])+(part[2]+part[3]))+((part[4]+part[5])+(part[6]+part[7]));
+        out += simd_shuffle_xor(out, 1u);
+        out += simd_shuffle_xor(out, 2u);
+        out *= inv_q;    // scale total once instead of per-element
+
+        if (lane_in_row == 0u) {
+            o_out[t * H * DV + h * DV + dv_idx] = out;
+        }
+    }  // token loop
+
+    // ── Write back state ──────────────────────────────────────────────────
+    for (uint e = 0u; e < V2_VALUES_PER_LANE; e++) {
+        state_h[(dk_base + e) * state_stride] = st[e];
+    }
+}

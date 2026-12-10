@@ -167,6 +167,15 @@ constant int   FC_HD    [[function_constant(12)]];
 constant int   FC_ROT   [[function_constant(13)]];
 constant float FC_QKEPS [[function_constant(15)]];
 
+// FC 29: QKN_HF_OUT — when true, write Q and gate in head-first [HQ, T, hd] layout.
+//        Uses T from buffer(8) for the stride.  k_out stays token-first.
+// FC 30: QKN_Q_BF16 — when QKN_HF_OUT=true and this is true, cast Q to bfloat16
+//        before writing (plain steel mode).  Gate is always fp32.
+constant bool _qkn_hf_fc   [[function_constant(29)]];
+constant bool _qkn_bf16_fc [[function_constant(30)]];
+constant bool QKN_HF_OUT   = is_function_constant_defined(_qkn_hf_fc)   && _qkn_hf_fc;
+constant bool QKN_Q_BF16   = is_function_constant_defined(_qkn_bf16_fc) && _qkn_bf16_fc;
+
 // ---------------------------------------------------------------------------
 // KERNEL: rms_norm
 // ---------------------------------------------------------------------------
@@ -309,18 +318,32 @@ kernel void qk_norm_rope(
 
     // --- Write outputs ---
     if (is_q) {
-        uint base_out = tok * FC_HQ * hd + head * hd;
+        // QKN_HF_OUT=true  → head-first [HQ, T, hd]: stride = head * T * hd + tok * hd
+        // QKN_HF_OUT=false → token-first [T, HQ, hd]: stride = tok * HQ * hd + head * hd
+        uint base_out = QKN_HF_OUT
+            ? (head * T * hd + tok * hd)
+            : (tok * (uint)FC_HQ * hd + head * hd);
+
         for (uint e = 0; e < n_per; ++e) {
-            q_out[base_out + lane + e * 32u] = vals[e];
+            uint idx = base_out + lane + e * 32u;
+            if (QKN_Q_BF16) {
+                // Plain steel mode: cast fp32 → bf16 raw bits and write as uint16
+                reinterpret_cast<device uint16_t*>(q_out)[idx] = f32_to_bf16_bits(vals[e]);
+            } else {
+                q_out[idx] = vals[e];
+            }
         }
-        // Copy gate: q_proj[..., h*hd*2+hd : h*hd*2+2*hd] → gate_out[t, h*hd :]
-        uint gate_in  = tok * FC_HQ * hd * 2u + head * hd * 2u + hd;
-        uint gate_out_base = tok * FC_HQ * hd + head * hd;
+
+        // Copy gate from q_proj second half → gate_out (fp32 always, no norm/rope).
+        uint gate_src = tok * (uint)FC_HQ * hd * 2u + head * hd * 2u + hd;
+        uint gate_dst = QKN_HF_OUT
+            ? (head * T * hd + tok * hd)
+            : (tok * (uint)FC_HQ * hd + head * hd);
         for (uint e = 0; e < n_per; ++e) {
-            gate_out[gate_out_base + lane + e * 32u] = q_proj[gate_in + lane + e * 32u];
+            gate_out[gate_dst + lane + e * 32u] = q_proj[gate_src + lane + e * 32u];
         }
     } else {
-        uint base_out = tok * FC_HK * hd + head * hd;
+        uint base_out = tok * (uint)FC_HK * hd + head * hd;
         for (uint e = 0; e < n_per; ++e) {
             k_out[base_out + lane + e * 32u] = vals[e];
         }

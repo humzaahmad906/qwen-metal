@@ -42,8 +42,8 @@
  * -----------------
  *   buffer(0) : device const float*  k_in      [T_new, KV_HEADS, HEAD_DIM]
  *   buffer(1) : device const float*  v_in      [T_new, KV_HEADS * HEAD_DIM]
- *   buffer(2) : device       float*  k_cache   [KV_HEADS * capacity * HEAD_DIM]
- *   buffer(3) : device       float*  v_cache   [KV_HEADS * capacity * HEAD_DIM]
+ *   buffer(2) : device       uchar*  k_cache   [KV_HEADS * capacity * HEAD_DIM] (float* or bf16* per FC 4)
+ *   buffer(3) : device       uchar*  v_cache   [KV_HEADS * capacity * HEAD_DIM] (float* or bf16* per FC 4)
  *   buffer(4) : constant     uint&   pos0      (first sequence position to write)
  *   buffer(5) : constant     uint&   T_new     (number of tokens to append)
  *   buffer(6) : constant     uint&   capacity  (KV cache capacity)
@@ -140,6 +140,10 @@ constant int KV_HEADS  [[function_constant(0)]];   // = 2
 constant int NUM_HEADS [[function_constant(1)]];   // = 8
 constant int GQA_GROUP [[function_constant(2)]];   // = 4
 constant int HEAD_DIM  [[function_constant(3)]];   // = 256
+// FC 4 : bool KV_BF16 — kv_append writes bf16 (2 B/elem) instead of fp32.
+// Optional; defaults to false when not supplied by the pipeline creator.
+constant bool _kv_bf16_fc [[function_constant(4)]];
+constant bool KV_BF16 = is_function_constant_defined(_kv_bf16_fc) && _kv_bf16_fc;
 
 // ---------------------------------------------------------------------------
 // Tile parameters.
@@ -168,8 +172,8 @@ inline uint kv_cache_offset(uint kv_h, uint seq_pos, uint d, uint capacity)
 kernel void kv_append(
     device const float*  k_in      [[buffer(0)]],
     device const float*  v_in      [[buffer(1)]],
-    device       float*  k_cache   [[buffer(2)]],
-    device       float*  v_cache   [[buffer(3)]],
+    device       uchar*  k_cache   [[buffer(2)]],  // float* or bfloat16* layout
+    device       uchar*  v_cache   [[buffer(3)]],
     constant     uint&   pos0      [[buffer(4)]],
     constant     uint&   T_new     [[buffer(5)]],
     constant     uint&   capacity  [[buffer(6)]],
@@ -190,8 +194,21 @@ kernel void kv_append(
     uint src = t * uint(KV_HEADS) * uint(HEAD_DIM) + kv_h * uint(HEAD_DIM) + d;
     uint dst = kv_cache_offset(kv_h, cache_pos, d, capacity);
 
-    k_cache[dst] = k_in[src];
-    v_cache[dst] = v_in[src];
+    float kv = k_in[src];
+    float vv = v_in[src];
+
+    if (KV_BF16) {
+        // Round-to-nearest-even bf16: add rounding bias then shift.
+        uint kbits = as_type<uint>(kv);
+        uint vbits = as_type<uint>(vv);
+        uint krnd  = kbits + 0x7FFFu + ((kbits >> 16u) & 1u);
+        uint vrnd  = vbits + 0x7FFFu + ((vbits >> 16u) & 1u);
+        ((device ushort*)k_cache)[dst] = (ushort)(krnd >> 16u);
+        ((device ushort*)v_cache)[dst] = (ushort)(vrnd >> 16u);
+    } else {
+        ((device float*)k_cache)[dst] = kv;
+        ((device float*)v_cache)[dst] = vv;
+    }
 }
 
 // ===========================================================================
@@ -492,4 +509,50 @@ kernel void attention_decode_combine(
     for (uint i = 0; i < ELEM_PER_THREAD; i++) {
         o_out[o_base + i] = acc[i] * inv_l;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Layout transpose: [dim_a, dim_b, dim_c] → [dim_b, dim_a, dim_c]
+//
+// q_tf_to_hf_bf16 — float[T, Hq, hd] → bfloat[Hq, T, hd]
+//   Used to convert Q from token-first to head-first (plain steel mode).
+//
+// q_tf_to_hf_f32  — float[dim_a, dim_b, dim_c] → float[dim_b, dim_a, dim_c]
+//   Used for:
+//     • Q token→head (split steel mode)
+//     • gate token→head
+//     • O head→token (reverse: pass dim_a=Hq, dim_b=T)
+//
+// Grid: (ceil(dim_a*dim_b*dim_c / 256), 1, 1), TGroup: (256, 1, 1)
+// ---------------------------------------------------------------------------
+kernel void q_tf_to_hf_bf16(
+    device const float*  src   [[buffer(0)]],
+    device       bfloat* dst   [[buffer(1)]],
+    constant uint&       dim_a [[buffer(2)]],
+    constant uint&       dim_b [[buffer(3)]],
+    constant uint&       dim_c [[buffer(4)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= dim_a * dim_b * dim_c) return;
+    uint c   = idx % dim_c;
+    uint tmp = idx / dim_c;
+    uint b   = tmp % dim_b;
+    uint a   = tmp / dim_b;
+    dst[b * dim_a * dim_c + a * dim_c + c] = bfloat(src[a * dim_b * dim_c + b * dim_c + c]);
+}
+
+kernel void q_tf_to_hf_f32(
+    device const float*  src   [[buffer(0)]],
+    device       float*  dst   [[buffer(1)]],
+    constant uint&       dim_a [[buffer(2)]],
+    constant uint&       dim_b [[buffer(3)]],
+    constant uint&       dim_c [[buffer(4)]],
+    uint idx [[thread_position_in_grid]])
+{
+    if (idx >= dim_a * dim_b * dim_c) return;
+    uint c   = idx % dim_c;
+    uint tmp = idx / dim_c;
+    uint b   = tmp % dim_b;
+    uint a   = tmp / dim_b;
+    dst[b * dim_a * dim_c + a * dim_c + c] = src[a * dim_b * dim_c + b * dim_c + c];
 }
