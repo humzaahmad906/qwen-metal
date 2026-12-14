@@ -134,3 +134,20 @@ Source: Apple MLX, v0.32.5
 License: MIT License
   Copyright © 2023-2024 Apple Inc.
   (Full MIT text identical to the first entry above.)
+
+---
+
+### metal-flash-attention (src/kernels/attns_mfa.metal)
+
+The `attns_mfa_prefill` kernel's blocking scheme (query-row parallelization,
+128-key traversal blocks, head-dimension blocking) is adapted from the
+attention kernel design in metal-flash-attention.
+
+Source: https://github.com/philipturner/metal-flash-attention
+  Relevant files: Sources/FlashAttention/Attention/AttentionDescriptor/
+  AttentionDescriptor+Parameters.swift, AttentionKernel+Caching.swift,
+  AttentionKernel+OuterProduct.swift
+
+License: MIT License
+  Copyright (c) 2024 Philip Turner
+  (Full MIT text identical to the first entry above.)
