@@ -1259,8 +1259,10 @@ static void forward_chunk_fast_decode(QieSession& sess, const int32_t* ids,
                                        int chunk_offset) {
     /* T=1 fast decode: embed → 24 fast layers → gemvf_lmhead_argmax */
     static constexpr int T = 1;
-    static constexpr uint32_t LMHEAD_RPT    = 8u;
-    static constexpr uint32_t LMHEAD_N_TG   = ((uint32_t)V + LMHEAD_RPT - 1u) / LMHEAD_RPT; /* 31040 */
+    static constexpr uint32_t LMHEAD_RPT      = 8u;
+    static constexpr uint32_t LMHEAD_N_TG     = ((uint32_t)V + LMHEAD_RPT - 1u) / LMHEAD_RPT; /* 31040 */
+    /* Q8 lmhead: GEMVQ2L_RPS=8 → 16 rows/TG → half as many TGs. */
+    static constexpr uint32_t LMHEAD_N_TG_Q8  = ((uint32_t)V + 15u) / 16u;  /* 15520 */
     static constexpr uint32_t LMHEAD_REDUCE_TG = 1024u;
 
     setup_pos_ids(sess, T, chunk_offset);
@@ -1305,9 +1307,10 @@ static void forward_chunk_fast_decode(QieSession& sess, const int32_t* ids,
     {
         uint32_t N_v = (uint32_t)V;
         uint32_t K_v = (uint32_t)D;
-        uint32_t N_TG = LMHEAD_N_TG;
 
         if (sess.is_q8) {
+            /* GEMVQ2L_RPS=8 → 16 rows/TG → grid = LMHEAD_N_TG_Q8 = ceil(V/16). */
+            uint32_t N_TG = LMHEAD_N_TG_Q8;
             std::vector<QIEConstantDescriptor> fcs = {
                 QIEConstantDescriptor::from_bool(46, true),  /* GEMVQ2_EMIT_LOGITS */
             };
@@ -1325,10 +1328,11 @@ static void forward_chunk_fast_decode(QieSession& sess, const int32_t* ids,
             sess.pass->set_buffer(9,  sess.lm_head_q_scales.buf, sess.lm_head_q_scales.offset);
             sess.pass->set_buffer(10, sess.lm_head_q_biases.buf, sess.lm_head_q_biases.offset);
             sess.pass->set_tg_memory(0, (size_t)(D + 7u) * 4u);
-            uint32_t grid[3] = {LMHEAD_N_TG, 1, 1};
+            uint32_t grid[3] = {LMHEAD_N_TG_Q8, 1, 1};
             uint32_t tg[3]   = {64u, 1u, 1u};
             sess.pass->dispatch_threadgroups(grid, tg);
         } else {
+            uint32_t N_TG = LMHEAD_N_TG;
             std::vector<QIEConstantDescriptor> fcs = {
                 QIEConstantDescriptor::from_int32(23, (int)LMHEAD_RPT),
                 QIEConstantDescriptor::from_bool (24, true),   /* EMIT_LOGITS */
@@ -1373,9 +1377,9 @@ static void forward_chunk_fast_decode(QieSession& sess, const int32_t* ids,
         }
     }
 
-    /* 4. gemvf_argmax_reduce */
+    /* 4. gemvf_argmax_reduce — N_TG matches whichever lmhead kernel ran above */
     {
-        uint32_t N_TG = LMHEAD_N_TG;
+        uint32_t N_TG = sess.is_q8 ? LMHEAD_N_TG_Q8 : LMHEAD_N_TG;
         uint32_t REDUCE_TG = LMHEAD_REDUCE_TG;
         /* FC 24 (EMIT_LOGITS) not used by argmax_reduce; pass empty */
         if (!sess.pass->set_pipeline("gemvf_argmax_reduce", {}, err))
@@ -1522,9 +1526,9 @@ static void dispatch_gemms_q8(QIEComputePass& pass,
                                uint32_t M, uint32_t N, uint32_t K,
                                bool accumulate = false) {
     std::string err;
-    if (!pass.set_pipeline("gemms_q8",
+    if (!pass.set_pipeline("gemms_q8a",
             {QIEConstantDescriptor::from_bool(0, accumulate)}, err))
-        throw std::runtime_error("gemms_q8: " + err);
+        throw std::runtime_error("gemms_q8a: " + err);
     pass.set_buffer(0, W_q.buf, W_q.offset);
     pass.set_buffer(1, X, x_off);
     pass.set_buffer(2, Y, 0);
@@ -2333,17 +2337,21 @@ static void forward_chunk_q8_prefill(QieSession& sess, const int32_t* ids, int T
  * Result argmax is written to dst_argmax_buf.                                    */
 static void dispatch_lmhead_argmax_row(QieSession& sess, size_t h_off,
                                         QIEBuffer* dst_argmax_buf) {
-    static constexpr uint32_t LMHEAD_RPT    = 8u;
-    static constexpr uint32_t LMHEAD_N_TG   = ((uint32_t)V + LMHEAD_RPT - 1u) / LMHEAD_RPT;
+    static constexpr uint32_t LMHEAD_RPT      = 8u;
+    static constexpr uint32_t LMHEAD_N_TG     = ((uint32_t)V + LMHEAD_RPT - 1u) / LMHEAD_RPT;
+    /* GEMVQ2L_RPS=8 → 16 rows/TG → half as many TGs for Q8 path. */
+    static constexpr uint32_t LMHEAD_N_TG_Q8  = ((uint32_t)V + 15u) / 16u;  /* 15520 */
     static constexpr uint32_t LMHEAD_REDUCE_TG = 1024u;
     std::string err;
+    /* actual_N_TG is set in each branch and used by the shared reduce block. */
+    uint32_t actual_N_TG = sess.is_q8 ? LMHEAD_N_TG_Q8 : LMHEAD_N_TG;
 
     if (sess.is_q8) {
         /* Q8 path: gemvq2_lmhead_argmax over quantized lm_head weight.
          * ABI: W_q[0], x[1], norm_w[2], part_vals[3], part_idxs[4], logits[5],
          *      N_vocab[6], K[7], N_TG[8], W_scales[9], W_biases[10].
-         * FC 46 = GEMVQ2_EMIT_LOGITS; TG=(64,1,1), grid=(ceil(V/8),1,1). */
-        uint32_t N_v = (uint32_t)V, K_v = (uint32_t)D, N_TG = LMHEAD_N_TG;
+         * FC 46 = GEMVQ2_EMIT_LOGITS; TG=(64,1,1), grid=(ceil(V/16),1,1). */
+        uint32_t N_v = (uint32_t)V, K_v = (uint32_t)D, N_TG = LMHEAD_N_TG_Q8;
         std::vector<QIEConstantDescriptor> fcs = {
             QIEConstantDescriptor::from_bool(46, false),   /* GEMVQ2_EMIT_LOGITS */
         };
@@ -2362,7 +2370,7 @@ static void dispatch_lmhead_argmax_row(QieSession& sess, size_t h_off,
         sess.pass->set_buffer(10, sess.lm_head_q_biases.buf, sess.lm_head_q_biases.offset);
         /* TG memory: tg_xn[K] + 7 scratch floats per gemvq2 kernel ABI */
         sess.pass->set_tg_memory(0, (size_t)(D + 7u) * 4u);
-        uint32_t grid[3] = {LMHEAD_N_TG, 1, 1};  /* ceil(V/8) = 31040 */
+        uint32_t grid[3] = {LMHEAD_N_TG_Q8, 1, 1};  /* ceil(V/16) = 15520 */
         uint32_t tg[3]   = {64u, 1u, 1u};
         sess.pass->dispatch_threadgroups(grid, tg);
     } else {
@@ -2389,13 +2397,12 @@ static void dispatch_lmhead_argmax_row(QieSession& sess, size_t h_off,
         sess.pass->dispatch_threadgroups(grid, tg);
     }
     {
-        uint32_t N_TG = LMHEAD_N_TG;
         if (!sess.pass->set_pipeline("gemvf_argmax_reduce", {}, err))
             throw std::runtime_error("gemvf_argmax_reduce: " + err);
         sess.pass->set_buffer(0, sess.lmhead_part_vals.get(), 0);
         sess.pass->set_buffer(1, sess.lmhead_part_idxs.get(), 0);
         sess.pass->set_buffer(2, dst_argmax_buf, 0);
-        sess.pass->set_bytes(3, &N_TG, 4);
+        sess.pass->set_bytes(3, &actual_N_TG, 4);
         sess.pass->set_tg_memory(0, LMHEAD_REDUCE_TG * 2u * 4u);
         uint32_t grid[3] = {1, 1, 1};
         uint32_t tg[3]   = {LMHEAD_REDUCE_TG, 1, 1};
@@ -2413,23 +2420,26 @@ static void dispatch_lmhead_argmax_row(QieSession& sess, size_t h_off,
  * tok-1 uses [N_TG..2*N_TG). Two argmax_reduce passes consume these.
  */
 static void dispatch_lmhead_argmax_t2(QieSession& sess) {
-    static constexpr uint32_t LMHEAD_RPT    = 8u;
-    static constexpr uint32_t LMHEAD_N_TG   = ((uint32_t)V + LMHEAD_RPT - 1u) / LMHEAD_RPT;
+    static constexpr uint32_t LMHEAD_RPT      = 8u;
+    static constexpr uint32_t LMHEAD_N_TG     = ((uint32_t)V + LMHEAD_RPT - 1u) / LMHEAD_RPT;
+    /* GEMVQ2L_RPS=8 → 16 rows/TG → half as many TGs for Q8 path. */
+    static constexpr uint32_t LMHEAD_N_TG_Q8  = ((uint32_t)V + 15u) / 16u;  /* 15520 */
     static constexpr uint32_t LMHEAD_REDUCE_TG = 1024u;
     std::string err;
+    const uint32_t actual_N_TG = sess.is_q8 ? LMHEAD_N_TG_Q8 : LMHEAD_N_TG;
 
     /* ── Pass 1: lmhead for both tokens ─────────────────────────────────── */
     if (sess.is_q8) {
         /* Q8 path: gemvq2_lmhead_argmax; dispatch twice for two tokens.
-         * Token-0 partials → [0..N_TG), token-1 partials → [N_TG..2*N_TG).
-         * Same argmax_reduce passes below consume them correctly. */
-        uint32_t N_v = (uint32_t)V, K_v = (uint32_t)D, N_TG = LMHEAD_N_TG;
+         * Token-0 partials → [0..N_TG_Q8), token-1 → [N_TG_Q8..2*N_TG_Q8).
+         * argmax_reduce passes below use actual_N_TG to consume them. */
+        uint32_t N_v = (uint32_t)V, K_v = (uint32_t)D, N_TG = LMHEAD_N_TG_Q8;
         std::vector<QIEConstantDescriptor> fcs = {
             QIEConstantDescriptor::from_bool(46, false),   /* GEMVQ2_EMIT_LOGITS */
         };
         for (int tok = 0; tok < 2; ++tok) {
             size_t h_off_tok = (size_t)tok * D * sizeof(float);
-            size_t p_off_tok = (size_t)tok * LMHEAD_N_TG;
+            size_t p_off_tok = (size_t)tok * LMHEAD_N_TG_Q8;
             if (!sess.pass->set_pipeline("gemvq2_lmhead_argmax", fcs, err))
                 throw std::runtime_error("gemvq2_lmhead_argmax(t2): " + err);
             sess.pass->set_buffer(0, sess.lm_head_q_w.buf, sess.lm_head_q_w.offset);
@@ -2449,7 +2459,7 @@ static void dispatch_lmhead_argmax_t2(QieSession& sess) {
                                        sess.lm_head_q_biases.offset);
             /* TG memory: tg_xn[K] + 7 scratch floats per gemvq2 kernel ABI */
             sess.pass->set_tg_memory(0, (size_t)(D + 7u) * 4u);
-            uint32_t grid[3] = {LMHEAD_N_TG, 1, 1};
+            uint32_t grid[3] = {LMHEAD_N_TG_Q8, 1, 1};
             uint32_t tg[3]   = {64u, 1u, 1u};
             sess.pass->dispatch_threadgroups(grid, tg);
         }
@@ -2482,33 +2492,31 @@ static void dispatch_lmhead_argmax_t2(QieSession& sess) {
         sess.pass->dispatch_threadgroups(grid, tg);
     }
 
-    /* ── Pass 2a: argmax_reduce for token-0 (partial_vals[0..N_TG)) ───────── */
+    /* ── Pass 2a: argmax_reduce for token-0 (partial_vals[0..actual_N_TG)) ─── */
     {
-        uint32_t N_TG = LMHEAD_N_TG;
         if (!sess.pass->set_pipeline("gemvf_argmax_reduce", {}, err))
             throw std::runtime_error("gemvf_argmax_reduce(t2-tok0): " + err);
         sess.pass->set_buffer(0, sess.lmhead_part_vals.get(), 0);
         sess.pass->set_buffer(1, sess.lmhead_part_idxs.get(), 0);
         sess.pass->set_buffer(2, sess.argmax_buf.get(), 0);
-        sess.pass->set_bytes(3, &N_TG, 4);
+        sess.pass->set_bytes(3, &actual_N_TG, 4);
         sess.pass->set_tg_memory(0, LMHEAD_REDUCE_TG * 2u * 4u);
         uint32_t grid[3] = {1, 1, 1};
         uint32_t tg[3]   = {LMHEAD_REDUCE_TG, 1, 1};
         sess.pass->dispatch_threadgroups(grid, tg);
     }
 
-    /* ── Pass 2b: argmax_reduce for token-1 (partial_vals[N_TG..2*N_TG)) ─── */
+    /* ── Pass 2b: argmax_reduce for token-1 (partial_vals[actual_N_TG..2*actual_N_TG)) */
     if (sess.argmax1_buf) {
-        uint32_t N_TG = LMHEAD_N_TG;
         if (!sess.pass->set_pipeline("gemvf_argmax_reduce", {}, err))
             throw std::runtime_error("gemvf_argmax_reduce(t2-tok1): " + err);
-        /* offset by N_TG elements (4 bytes each) for the second token's partials */
+        /* offset by actual_N_TG elements (4 bytes each) for the second token's partials */
         sess.pass->set_buffer(0, sess.lmhead_part_vals.get(),
-                               (size_t)LMHEAD_N_TG * sizeof(float));
+                               (size_t)actual_N_TG * sizeof(float));
         sess.pass->set_buffer(1, sess.lmhead_part_idxs.get(),
-                               (size_t)LMHEAD_N_TG * sizeof(uint32_t));
+                               (size_t)actual_N_TG * sizeof(uint32_t));
         sess.pass->set_buffer(2, sess.argmax1_buf.get(), 0);
-        sess.pass->set_bytes(3, &N_TG, 4);
+        sess.pass->set_bytes(3, &actual_N_TG, 4);
         sess.pass->set_tg_memory(0, LMHEAD_REDUCE_TG * 2u * 4u);
         uint32_t grid[3] = {1, 1, 1};
         uint32_t tg[3]   = {LMHEAD_REDUCE_TG, 1, 1};

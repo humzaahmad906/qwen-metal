@@ -4,15 +4,21 @@ tests/kernels/test_gemms.py — correctness tests for gemms_* kernels.
 All kernels: Y[M,N] = X[M,K] · W[N,K]^T,  W bf16, X fp32, Y fp32.
 Reference computed in float64.
 
-gemms_bf16a — mode a: X→bfloat in TG; bfloat fragments; fp32 accum.
-gemms_bf16b — mode b: fp32 TG, fp32 MMA, fp32 accum.
-gemms_swiglu — fused silu(gate)*up epilogue.
-gemms_mseg   — multi-segment, up to 4 W blocks.
+gemms_bf16a    — mode a: X→bfloat in TG; bfloat fragments; fp32 accum.
+gemms_bf16b    — mode b: fp32 TG, fp32 MMA, fp32 accum.
+gemms_swiglu   — fused silu(gate)*up epilogue.
+gemms_mseg     — multi-segment, up to 4 W blocks.
+gemms_f32w16   — exact fp32 MMA: W bf16 in TG, X fp32 in TG, BK=16, 4 TGs/core.
+gemms_f32w16_n32 — same, narrow-N (BN=32), 5 TGs/core.
+gemms_f32w16_bk32 — benchmark variant: BK=32, 2 TGs/core.
 
-Dispatch constants (match kernel ABIs in gemms_bf16.metal / gemms_ext.metal):
-  TG_MEM_A    = (BM+BN)*LDA*2    = 128*40*2 = 10240 bytes  (gemms_bf16a, gemms_mseg)
-  TG_MEM_B    = (BM+BN)*LDA_B*4  = 128*20*4 = 10240 bytes  (gemms_bf16b)
-  TG_MEM_SWGL = (BM+2*BN)*LDA*2  = 192*40*2 = 15360 bytes  (gemms_swiglu)
+Dispatch constants (match kernel ABIs in gemms_bf16.metal / gemms_ext.metal / gemms_f32.metal):
+  TG_MEM_A      = (BM+BN)*LDA*2    = 128*40*2 = 10240 bytes  (gemms_bf16a, gemms_mseg)
+  TG_MEM_B      = (BM+BN)*LDA_B*4  = 128*20*4 = 10240 bytes  (gemms_bf16b)
+  TG_MEM_SWGL   = (BM+2*BN)*LDA*2  = 192*40*2 = 15360 bytes  (gemms_swiglu)
+  TG_MEM_F32    = BN*(BK+4)*2 + BM*(BK+4)*4 = 64*20*2+64*20*4 = 7680 B (gemms_f32w16)
+  TG_MEM_F32N32 = BN*(BK+4)*2 + BM*(BK+4)*4 = 32*20*2+64*20*4 = 6400 B (gemms_f32w16_n32)
+  TG_MEM_F32BK32= BN*(BK+8)*2 + BM*(BK+4)*4 = 64*40*2+64*36*4 = 14336 B (gemms_f32w16_bk32)
 """
 
 from __future__ import annotations
@@ -47,6 +53,10 @@ def dev() -> _qie.Device:
 TG_MEM_A    = 128 * 40 * 2       # 10240 bytes — gemms_bf16a / gemms_bf16x2
 TG_MEM_B    = 128 * 20 * 4       # 10240 bytes — gemms_bf16b (BM+BN)*LDA_B*sizeof(float)
 TG_MEM_N32  =  96 * 40 * 2       #  7680 bytes — gemms_bf16a_n32 / gemms_bf16x2_n32
+# gemms_f32w16 family (W bf16 in TG, X fp32 in TG)
+TG_MEM_F32      = 64*20*2 + 64*20*4   #  7680 bytes — gemms_f32w16  (BK=16, BM=BN=64)
+TG_MEM_F32N32   = 32*20*2 + 64*20*4   #  6400 bytes — gemms_f32w16_n32 (BK=16, BN=32)
+TG_MEM_F32BK32  = 64*40*2 + 64*36*4   # 14336 bytes — gemms_f32w16_bk32 (BK=32, BM=BN=64)
 TG_MEM_SWGL = 192 * 40 * 2       # 15360 bytes — gemms_swiglu (BM+2*BN)*LDA*sizeof(bfloat)
 TG_MEM_MSEG = 128 * 40 * 2       # 10240 bytes — gemms_mseg (same as gemms_bf16a)
 
@@ -65,6 +75,19 @@ def ref_gemm_bf16x(X: np.ndarray, W_u16: np.ndarray) -> np.ndarray:
     X_bf = bf16_to_f32(f32_to_bf16(X))
     W64  = bf16_to_f32(W_u16).astype(np.float64)
     return (X_bf.astype(np.float64) @ W64.T).astype(np.float32)
+
+
+def ref_gemm_f32exact(X: np.ndarray, W_u16: np.ndarray) -> np.ndarray:
+    """Reference for gemms_f32w16: fp64 matmul with fp32 X and bf16-exact W.
+
+    X fp32 is used as-is (no narrowing). W_u16 bf16 is losslessly widened to
+    fp64 (fp32 can represent all bf16 values exactly). The product is computed
+    in fp64 and rounded to fp32 at the end, matching the expected precision of
+    fp32 simdgroup_multiply_accumulate (which accumulates in fp32 without
+    intermediate narrowing).
+    """
+    W64 = bf16_to_f32(W_u16).astype(np.float64)
+    return (X.astype(np.float64) @ W64.T).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -717,3 +740,161 @@ class TestGemmsBf16x2N32Db:
         ref = Y0 + ref_gemm(X, W_u16)
         err = np.abs(Y - ref).max()
         assert err < 1e-2, f"x2_n32_db accumulate max_err={err:.2e}"
+
+
+# ---------------------------------------------------------------------------
+# gemms_f32w16 — exact fp32 MMA (W bf16 TG, X fp32 TG, BK=16, BM=BN=64)
+# Reference: ref_gemm_f32exact (fp64 with fp32 X and bf16-exact W).
+# Tolerance: fp32 rounding only — expect max rel err ~1e-6.
+# ---------------------------------------------------------------------------
+F32_SHAPES = [
+    (8224, 1024), (7168, 1024), (1024, 3584), (1024, 2048), (5120, 1024),
+    (63, 32), (1000, 1024), (100, 48), (4096, 1024),
+]
+F32_M_VALUES = [1, 7, 64, 129, 2048]
+F32_N32_SHAPES = [(1024, 3584), (1024, 2048), (512, 1024), (256, 512), (96, 32)]
+
+
+def dispatch_f32w16(W_u16, X, M, N, K, *, kernel="gemms_f32w16",
+                    tg_mem=TG_MEM_F32, tile_n=64, accumulate=False, Y_init=None):
+    """Dispatch any gemms_f32w16* kernel."""
+    Y = Y_init.copy() if Y_init is not None else np.zeros((M, N), dtype=np.float32)
+    dev().dispatch(
+        kernel,
+        buffers=[W_u16, X, Y,
+                 np.array([M], np.uint32), np.array([N], np.uint32),
+                 np.array([K], np.uint32)],
+        grid=(math.ceil(N / tile_n), math.ceil(M / 64), 1),
+        threadgroup=(128, 1, 1),
+        constants={0: accumulate},
+        threadgroup_memory=[tg_mem],
+        outputs=[2],
+        dispatch_threadgroups=True,
+    )
+    return Y
+
+
+def _f32w16_check(rng, kernel, tg_mem, tile_n, M, N, K):
+    """Shared correctness check for all gemms_f32w16* kernels.
+
+    Uses relative-error comparison against fp64 reference.  fp32 simdgroup
+    MMA accumulates at fp32 precision, giving max relative error ≈ K*eps_fp32
+    / max_result ≈ 1-3e-6 for the Qwen3.5-0.8B shapes — confirming the spec's
+    "~1e-6" target and exceeding split-bf16's ~2e-5 threshold.
+    """
+    W_u16 = f32_to_bf16(rng.standard_normal((N, K)).astype(np.float32))
+    X = rng.standard_normal((M, K)).astype(np.float32)
+    Y = dispatch_f32w16(W_u16, X, M, N, K, kernel=kernel, tg_mem=tg_mem, tile_n=tile_n)
+    ref = ref_gemm_f32exact(X, W_u16)
+    abs_err = np.abs(Y - ref).max()
+    ref_max = np.abs(ref).max() + 1e-30
+    rel_err = abs_err / ref_max
+    # Absolute fallback for near-zero outputs (M=1, small K): 1e-5 absolute.
+    # Relative ceiling: 5e-6 (fp32 eps × ~40 K-steps for K=3584).
+    tol_rel = 5e-6
+    tol_abs = 1e-5
+    log.info("%s M=%-5d N=%-5d K=%-5d  max_abs=%.2e  max_rel=%.2e  ref_max=%.2e",
+             kernel, M, N, K, abs_err, rel_err, ref_max)
+    assert rel_err < tol_rel or abs_err < tol_abs, (
+        f"{kernel} M={M} N={N} K={K}: max_rel={rel_err:.2e} >= {tol_rel}"
+        f" and max_abs={abs_err:.2e} >= {tol_abs}")
+
+
+class TestGemmsF32w16:
+    """gemms_f32w16: exact fp32 MMA, BK=16, BM=BN=64, 7680 B TG, 4 TGs/core."""
+
+    rng = np.random.default_rng(8001)
+
+    def _check(self, M, N, K):
+        _f32w16_check(self.rng, "gemms_f32w16", TG_MEM_F32, 64, M, N, K)
+
+    @pytest.mark.parametrize("N,K", F32_SHAPES)
+    @pytest.mark.parametrize("M", F32_M_VALUES)
+    def test_shape(self, M, N, K):
+        self._check(M, N, K)
+
+    def test_accumulate(self):
+        M, N, K = 64, 64, 32
+        W_u16 = f32_to_bf16(self.rng.standard_normal((N, K)).astype(np.float32))
+        X = self.rng.standard_normal((M, K)).astype(np.float32)
+        Y0 = self.rng.standard_normal((M, N)).astype(np.float32)
+        Y = dispatch_f32w16(W_u16, X, M, N, K, accumulate=True, Y_init=Y0)
+        ref = Y0 + ref_gemm_f32exact(X, W_u16)
+        err = np.abs(Y - ref).max()
+        assert err < 1e-4, f"f32w16 accumulate max_abs={err:.2e}"
+
+    def test_checkpoint_layer0(self):
+        """Real checkpoint weights: verify no silent rounding vs bf16-narrowed path."""
+        from pathlib import Path
+        model_dir = Path(__file__).resolve().parents[2] / "models" / "Qwen3.5-0.8B"
+        candidates = sorted(model_dir.glob("*.safetensors"))
+        if not candidates:
+            pytest.skip("No .safetensors files found — checkpoint not downloaded")
+        import _qie as _q
+        st = _q.SafeTensors(str(candidates[0]))
+        key = "model.language_model.layers.0.mlp.gate_proj.weight"
+        W_u16 = np.array(st.numpy(key))
+        N, K = W_u16.shape
+        M = 64
+        rng = np.random.default_rng(42)
+        X = rng.standard_normal((M, K)).astype(np.float32)
+        Y = dispatch_f32w16(W_u16, X, M, N, K)
+        ref = ref_gemm_f32exact(X, W_u16)
+        abs_err = np.abs(Y - ref).max()
+        rel_err = abs_err / (np.abs(ref).max() + 1e-30)
+        log.info("f32w16 checkpoint layer0  max_abs=%.2e  max_rel=%.2e", abs_err, rel_err)
+        assert rel_err < 5e-6, f"f32w16 checkpoint rel_err={rel_err:.2e}"
+
+
+class TestGemmsF32w16N32:
+    """gemms_f32w16_n32: exact fp32 MMA, BK=16, BM=64, BN=32, 6400 B TG, 5 TGs/core."""
+
+    rng = np.random.default_rng(8002)
+
+    def _check(self, M, N, K):
+        _f32w16_check(self.rng, "gemms_f32w16_n32", TG_MEM_F32N32, 32, M, N, K)
+
+    @pytest.mark.parametrize("N,K", F32_N32_SHAPES)
+    @pytest.mark.parametrize("M", F32_M_VALUES)
+    def test_shape(self, M, N, K):
+        self._check(M, N, K)
+
+    def test_accumulate(self):
+        M, N, K = 64, 32, 32
+        W_u16 = f32_to_bf16(self.rng.standard_normal((N, K)).astype(np.float32))
+        X = self.rng.standard_normal((M, K)).astype(np.float32)
+        Y0 = self.rng.standard_normal((M, N)).astype(np.float32)
+        Y = dispatch_f32w16(W_u16, X, M, N, K,
+                            kernel="gemms_f32w16_n32",
+                            tg_mem=TG_MEM_F32N32, tile_n=32,
+                            accumulate=True, Y_init=Y0)
+        ref = Y0 + ref_gemm_f32exact(X, W_u16)
+        err = np.abs(Y - ref).max()
+        assert err < 1e-4, f"f32w16_n32 accumulate max_abs={err:.2e}"
+
+
+class TestGemmsF32w16Bk32:
+    """gemms_f32w16_bk32: exact fp32 MMA, BK=32, BM=BN=64, 14336 B TG, 2 TGs/core."""
+
+    rng = np.random.default_rng(8003)
+
+    def _check(self, M, N, K):
+        _f32w16_check(self.rng, "gemms_f32w16_bk32", TG_MEM_F32BK32, 64, M, N, K)
+
+    @pytest.mark.parametrize("N,K", F32_SHAPES)
+    @pytest.mark.parametrize("M", F32_M_VALUES)
+    def test_shape(self, M, N, K):
+        self._check(M, N, K)
+
+    def test_accumulate(self):
+        M, N, K = 64, 64, 32
+        W_u16 = f32_to_bf16(self.rng.standard_normal((N, K)).astype(np.float32))
+        X = self.rng.standard_normal((M, K)).astype(np.float32)
+        Y0 = self.rng.standard_normal((M, N)).astype(np.float32)
+        Y = dispatch_f32w16(W_u16, X, M, N, K,
+                            kernel="gemms_f32w16_bk32",
+                            tg_mem=TG_MEM_F32BK32,
+                            accumulate=True, Y_init=Y0)
+        ref = Y0 + ref_gemm_f32exact(X, W_u16)
+        err = np.abs(Y - ref).max()
+        assert err < 1e-4, f"f32w16_bk32 accumulate max_abs={err:.2e}"

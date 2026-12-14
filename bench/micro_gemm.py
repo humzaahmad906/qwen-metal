@@ -174,6 +174,11 @@ TG_DB32_A   = 2 * 128 * 40 * 2    # 20480 B — gemms_bf16a_db / gemms_bf16x2_db
 TG_DB16_A   = 2 * 128 * 20 * 2    # 10240 B — gemms_bf16a_db16 / gemms_bf16x2_db16 (BK=16)
 TG_DBN32_A  = 2 *  96 * 40 * 2    # 15360 B — *_n32_db  (BK=32, BN=32)
 
+# gemms_f32w16 family (W bf16 TG, X fp32 TG, exact fp32 MMA)
+TG_F32W16      = 64*20*2 + 64*20*4   #  7680 B — gemms_f32w16  (BK=16, BM=BN=64, 4 TGs/core)
+TG_F32W16_N32  = 32*20*2 + 64*20*4   #  6400 B — gemms_f32w16_n32 (BK=16, BN=32, 5 TGs/core)
+TG_F32W16_BK32 = 64*40*2 + 64*36*4   # 14336 B — gemms_f32w16_bk32 (BK=32, 2 TGs/core)
+
 
 def bench_gemms(dev, kernel, W_u16, X, M, N, K, tg_mem) -> float:
     """Return GFLOP/s for a gemms_* kernel (tile=64, threadgroup=128)."""
@@ -209,6 +214,24 @@ def bench_gemms_swiglu(dev, W_gate_u16, W_up_u16, X, M, N, K) -> float:
     )
     ms = _best_ms(dev, "gemms_swiglu", **kw)
     return 2.0 * 2.0 * M * N * K / ms / 1e6
+
+
+def bench_gemms_f32w16(dev, kernel, W_u16, X, M, N, K, tg_mem, tile_n=64) -> float:
+    """Return GFLOP/s for a gemms_f32w16* kernel."""
+    Y = np.zeros((M, N), dtype=np.float32)
+    kw = dict(
+        buffers=[W_u16, X, Y,
+                 np.array([M], np.uint32), np.array([N], np.uint32),
+                 np.array([K], np.uint32)],
+        grid=(math.ceil(N / tile_n), math.ceil(M / 64), 1),
+        threadgroup=(128, 1, 1),
+        constants={0: False},
+        threadgroup_memory=[tg_mem],
+        outputs=[2],
+        dispatch_threadgroups=True,
+    )
+    ms = _best_ms(dev, kernel, **kw)
+    return 2.0 * M * N * K / ms / 1e6
 
 
 def bench_gemms_db(dev, kernel, W_u16, X, M, N, K, tg_mem, tile_n=64) -> float:
@@ -417,6 +440,51 @@ def main() -> None:
     print("  bf16 mode:   prefer db16 (10 KB, 3 TG/core) if db16>=db32-5%,"
           " else db32; use n32_db for N<=1024")
     print("  split mode:  prefer db16 for large N; x2_n32_db for N<=1024")
+
+    # ── gemms_f32w16 exact-fp32 table ───────────────────────────────────────
+    print()
+    hdr5 = (f"{'Layer':>10} {'M':>5} {'N':>5} {'K':>5} "
+            f"{'gemmsA':>8} {'bf16x2':>8} {'gemmsB':>8} "
+            f"{'f32bk16':>9} {'f32bk32':>9} {'MLX':>7} "
+            f"{'%bk16/A':>9} {'winner':>9}")
+    print("── gemms_f32w16 exact-fp32 vs bf16a / bf16x2 / gemmsB / MLX ──")
+    print(hdr5)
+    print("-" * len(hdr5))
+
+    F32_BENCH_SHAPES = [
+        ("qkvzab",   8224, 1024),
+        ("gate|up",  7168, 1024),
+        ("down",     1024, 3584),
+        ("out_proj", 1024, 2048),
+        ("q|k|v",    5120, 1024),
+    ]
+    for name, N, K in F32_BENCH_SHAPES:
+        W = f32_to_bf16(rng.standard_normal((N, K)).astype(np.float32))
+        for M in [512, 2048]:
+            X = rng.standard_normal((M, K)).astype(np.float32)
+            g_a    = bench_gemms(dev, "gemms_bf16a",  W, X, M, N, K, TG_GEMMS_A)
+            g_x2   = bench_gemms(dev, "gemms_bf16x2", W, X, M, N, K, TG_GEMMS_A)
+            g_b    = bench_gemms(dev, "gemms_bf16b",  W, X, M, N, K, TG_GEMMS_B)
+            g_f16  = bench_gemms_f32w16(dev, "gemms_f32w16",      W, X, M, N, K, TG_F32W16)
+            g_f32  = bench_gemms_f32w16(dev, "gemms_f32w16_bk32", W, X, M, N, K, TG_F32W16_BK32)
+            g_mlx  = bench_mlx(W, X, M, N, K)
+
+            best_exact = max(g_f16, g_f32)
+            pct = g_f16 / g_a * 100.0 if g_a > 0 else float("nan")
+            winner = "bk16" if g_f16 >= g_f32 else "bk32"
+
+            def fmt(v):  return f"{v/1e3:7.3f}T" if not math.isnan(v) else "    n/a"
+            def fmtp(v): return f"{v:8.1f}%"
+            print(f"{name:>10} {M:>5} {N:>5} {K:>5} "
+                  f"{fmt(g_a)} {fmt(g_x2)} {fmt(g_b)} "
+                  f"{fmt(g_f16):>9} {fmt(g_f32):>9} {fmt(g_mlx)} "
+                  f"{fmtp(pct)} {winner:>9}")
+        print()
+
+    print("Target: gemms_f32w16 >= 90% of gemms_bf16a throughput at exact fp32 accuracy.")
+    print("Selection rule (exact preset host):")
+    print("  N > 1024: gemms_f32w16 (BK=16 if wins) or gemms_f32w16_bk32 (BK=32 if wins)")
+    print("  N <= 1024: gemms_f32w16_n32 (BK=16, BN=32)")
 
 
 if __name__ == "__main__":

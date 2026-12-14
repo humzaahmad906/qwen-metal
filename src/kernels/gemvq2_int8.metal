@@ -280,7 +280,7 @@ kernel void gemvq2_int8(
 // Buffer layout identical to gemvq_lmhead_argmax (buffers 0-10).
 // ═══════════════════════════════════════════════════════════════════════════
 constant bool GEMVQ2_EMIT_LOGITS [[function_constant(46)]];
-constant constexpr uint GEMVQ2L_RPS = 4u;   // rows per simdgroup (2 simds × 4 = 8/TG)
+constant constexpr uint GEMVQ2L_RPS = 8u;   // rows per simdgroup (2 simds × 8 = 16/TG)
 
 kernel void gemvq2_lmhead_argmax(
     device const uint*     W_q       [[buffer(0)]],
